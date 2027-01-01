@@ -20,4 +20,8 @@ android {
     }
 }
 
-// No dependencies block: the app uses only the Android framework.
+// Only Google's ML Kit, used for code and text scanning. Models are inside the app.
+dependencies {
+    implementation "com.google.mlkit:barcode-scanning:17.3.0"
+    implementation "com.google.mlkit:text-recognition-devanagari:16.0.1"
+}

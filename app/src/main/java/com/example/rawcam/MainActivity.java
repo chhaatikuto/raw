@@ -4,6 +4,20 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.hardware.camera2.params.MeteringRectangle;
+import android.media.MediaActionSound;
+import android.util.Rational;
+import android.view.GestureDetector;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
+import android.widget.ImageView;
 import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
 import android.graphics.SurfaceTexture;
@@ -55,10 +69,14 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private static final int YELLOW = 0xffffd60a;
     private static final int FLASH_OFF = 0, FLASH_AUTO = 1, FLASH_ON = 2, FLASH_TORCH = 3;
     private static final String[] FLASH_NAMES = {"Flash off", "Flash auto", "Flash on", "Torch"};
+    private static final String[] FORMATS = {"JPEG", "HEIF", "JPEG+RAW", "RAW"};
+    private static final int HEIF = 1, JPEG_RAW = 2, RAW_ONLY = 3;
+    private static final int[] TIMERS = {0, 3, 10};
     private static final int IDLE = 0, FOCUS = 1, METER = 2, CAPTURE = 3;
 
     private static final class Lens {
         String openId, physicalId, label;
+        boolean front;
     }
 
     private interface Writer { void write(OutputStream out) throws IOException; }
@@ -83,6 +101,24 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private HandlerThread thread;
     private Handler handler;
     private boolean askedPermission;
+
+    private TextView formatChip, timerChip, gridChip, evChip, countdown;
+    private ImageView thumbnail;
+    private View blink, grid, focusRing;
+    private volatile int format = JPEG_RAW, ev = 0;
+    private int timerIndex, secondsLeft;
+    private float downZoom = 1f;
+    private volatile MeteringRectangle[] focusArea;
+    private Uri lastUri;
+    private final MediaActionSound sound = new MediaActionSound();
+    private final Handler ui = new Handler(android.os.Looper.getMainLooper());
+    private String stillExtension = ".jpg", stillMime = "image/jpeg";
+
+    private Extras extras;
+    private boolean showGrid;
+    private Panorama panorama;
+    private TextView panoChip;
+    private volatile float tilt;
 
     // Camera thread only
     private int generation, sessionSerial, shot;
@@ -109,7 +145,9 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        Report.catchCrashes(this);
         manager = (CameraManager) getSystemService(CAMERA_SERVICE);
+        extras = new Extras(this);
 
         LinearLayout root = column();
         root.setBackgroundColor(0xff000000);
@@ -134,10 +172,69 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             mark(macroChip, macro);
             refreshPreview();
         });
+        SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+        format = prefs.getInt("format", JPEG_RAW);
+        formatChip = chip(FORMATS[format]);
+        formatChip.setOnClickListener(v -> {
+            format = (format + 1) % FORMATS.length;
+            formatChip.setText(FORMATS[format]);
+            prefs.edit().putInt("format", format).apply();
+            reconfigure();
+        });
+        timerChip = chip("Timer off");
+        timerChip.setOnClickListener(v -> {
+            timerIndex = (timerIndex + 1) % TIMERS.length;
+            timerChip.setText(timerIndex == 0 ? "Timer off" : "Timer " + TIMERS[timerIndex] + "s");
+            mark(timerChip, timerIndex != 0);
+        });
+        gridChip = chip("Grid");
+        gridChip.setOnClickListener(v -> {
+            showGrid = !showGrid;
+            grid.invalidate();
+            mark(gridChip, showGrid);
+        });
+        evChip = chip("EV 0");
+        evChip.setOnClickListener(v -> {
+            ev = ev >= 2 ? -2 : ev + 1;
+            evChip.setText("EV " + (ev > 0 ? "+" + ev : ev));
+            mark(evChip, ev != 0);
+            refreshPreview();
+        });
+        TextView codeChip = chip("Scan QR/Bar");
+        codeChip.setOnClickListener(v -> extras.scanCode(preview.getBitmap()));
+        TextView textChip = chip("Read text");
+        textChip.setOnClickListener(v -> extras.readText(preview.getBitmap()));
+        panoChip = chip("Panorama");
+        panoChip.setOnClickListener(v -> {
+            if (panorama == null) startPanorama();
+            else stopPanorama(true);
+        });
+        TextView settingsChip = chip("Settings");
+        settingsChip.setOnClickListener(v -> extras.showSettings(() -> {
+            grid.invalidate();
+            reconfigure();
+        }));
+        TextView reportChip = chip("Phone report");
+        reportChip.setOnClickListener(v -> {
+            info.setText("Making report");
+            Report.saveAndShare(this);
+        });
+        top.addView(settingsChip);
+        top.addView(reportChip);
+        top.addView(codeChip);
+        top.addView(textChip);
+        top.addView(panoChip);
+        top.addView(formatChip);
+        top.addView(timerChip);
+        top.addView(gridChip);
+        top.addView(evChip);
         top.addView(flashChip);
         top.addView(maxChip);
         top.addView(macroChip);
-        root.addView(top);
+        HorizontalScrollView topScroll = new HorizontalScrollView(this);
+        topScroll.setHorizontalScrollBarEnabled(false);
+        topScroll.addView(top);
+        root.addView(topScroll);
 
         info = text("Starting camera", 12, 0xffbbbbbb);
         info.setGravity(Gravity.CENTER);
@@ -153,6 +250,47 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         timer.setTextSize(18);
         timer.setVisibility(View.GONE);
         frame.addView(timer, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        grid = new View(this) {
+            private final Paint paint = new Paint();
+            @Override
+            protected void onDraw(Canvas canvas) {
+                paint.setColor(0x80ffffff);
+                paint.setStrokeWidth(dp(1));
+                float left = preview.getLeft(), top = preview.getTop();
+                float w = preview.getWidth(), h = preview.getHeight();
+                if (extras.get("level") == 1) {
+                    float cx = left + w / 2, cy = top + h / 2;
+                    paint.setColor(Math.abs(tilt) < 1.5f ? YELLOW : 0xccffffff);
+                    canvas.save();
+                    canvas.rotate(-tilt, cx, cy);
+                    canvas.drawLine(cx - w / 5, cy, cx + w / 5, cy, paint);
+                    canvas.restore();
+                    paint.setColor(0x80ffffff);
+                }
+                if (!showGrid) return;
+                for (int i = 1; i < 3; i++) {
+                    canvas.drawLine(left + w * i / 3, top, left + w * i / 3, top + h, paint);
+                    canvas.drawLine(left, top + h * i / 3, left + w, top + h * i / 3, paint);
+                }
+            }
+        };
+        frame.addView(grid, new FrameLayout.LayoutParams(-1, -1));
+
+        focusRing = new View(this);
+        GradientDrawable ring = new GradientDrawable();
+        ring.setShape(GradientDrawable.OVAL);
+        ring.setStroke(dp(2), YELLOW);
+        focusRing.setBackground(ring);
+        focusRing.setAlpha(0f);
+        frame.addView(focusRing, new FrameLayout.LayoutParams(dp(72), dp(72)));
+
+        countdown = text("", 96, 0xffffffff);
+        frame.addView(countdown, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+        blink = new View(this);
+        blink.setBackgroundColor(0xff000000);
+        blink.setAlpha(0f);
+        frame.addView(blink, new FrameLayout.LayoutParams(-1, -1));
+        addGestures();
         root.addView(frame, new LinearLayout.LayoutParams(-1, 0, 1));
 
         zoomBar = new SeekBar(this);
@@ -194,15 +332,39 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
         shutter = new View(this);
         shutter.setContentDescription("Shutter");
-        shutter.setOnClickListener(v -> {
-            if (handler != null) handler.post(this::onShutter);
-        });
+        shutter.setOnClickListener(v -> pressShutter());
         styleShutter(false);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(76), dp(76));
-        lp.gravity = Gravity.CENTER_HORIZONTAL;
-        lp.setMargins(0, dp(8), 0, dp(16));
-        root.addView(shutter, lp);
 
+        thumbnail = new ImageView(this);
+        thumbnail.setContentDescription("Last shot");
+        thumbnail.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        GradientDrawable empty = new GradientDrawable();
+        empty.setColor(0xff262626);
+        empty.setCornerRadius(dp(10));
+        thumbnail.setBackground(empty);
+        thumbnail.setClipToOutline(true);
+        thumbnail.setOnClickListener(v -> openLast());
+
+        TextView flip = chip("Flip");
+        flip.setOnClickListener(v -> {
+            v.animate().rotationBy(360).setDuration(350).start();
+            flipCamera();
+        });
+
+        FrameLayout bottom = new FrameLayout(this);
+        FrameLayout.LayoutParams left = new FrameLayout.LayoutParams(dp(54), dp(54),
+                Gravity.CENTER_VERTICAL | Gravity.START);
+        left.setMarginStart(dp(28));
+        bottom.addView(thumbnail, left);
+        bottom.addView(shutter, new FrameLayout.LayoutParams(dp(76), dp(76), Gravity.CENTER));
+        FrameLayout.LayoutParams right = new FrameLayout.LayoutParams(-2, -2,
+                Gravity.CENTER_VERTICAL | Gravity.END);
+        right.setMarginEnd(dp(28));
+        bottom.addView(flip, right);
+        bottom.setPadding(0, dp(8), 0, dp(16));
+        root.addView(bottom);
+
+        sound.load(MediaActionSound.SHUTTER_CLICK);
         root.setOnApplyWindowInsetsListener((View v, WindowInsets in) -> {
             v.setPadding(in.getSystemWindowInsetLeft(), in.getSystemWindowInsetTop(),
                     in.getSystemWindowInsetRight(), in.getSystemWindowInsetBottom());
@@ -213,9 +375,217 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         orientationListener = new OrientationEventListener(this) {
             @Override
             public void onOrientationChanged(int angle) {
-                if (angle != ORIENTATION_UNKNOWN) deviceDegrees = ((angle + 45) / 90 * 90) % 360;
+                if (angle == ORIENTATION_UNKNOWN) return;
+                deviceDegrees = ((angle + 45) / 90 * 90) % 360;
+                tilt = angle - (angle + 45) / 90 * 90;
+                if (grid != null && extras.get("level") == 1) grid.invalidate();
             }
         };
+    }
+
+    // ---------------------------------------------------------------- interaction
+
+    private void addGestures() {
+        ScaleGestureDetector pinch = new ScaleGestureDetector(this,
+                new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override
+            public boolean onScale(ScaleGestureDetector d) {
+                downZoom = Math.max(0.5f, Math.min(10f, downZoom * d.getScaleFactor()));
+                zoom = downZoom;
+                info.setText(String.format(Locale.US, "Zoom %.1fx", zoom));
+                if (handler != null) handler.post(MainActivity.this::applyPreview);
+                return true;
+            }
+        });
+        GestureDetector taps = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent e) { return true; }
+            @Override
+            public boolean onSingleTapUp(MotionEvent e) {
+                focusAt(e.getX(), e.getY());
+                return true;
+            }
+            @Override
+            public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
+                if (Math.abs(vx) > Math.abs(vy) * 1.5f) setMode(vx < 0);
+                return true;
+            }
+        });
+        frame.setOnTouchListener((v, e) -> {
+            pinch.onTouchEvent(e);
+            if (!pinch.isInProgress() && e.getPointerCount() == 1) taps.onTouchEvent(e);
+            return true;
+        });
+    }
+
+    private void focusAt(float x, float y) {
+        float u = (x - preview.getLeft()) / preview.getWidth();
+        float v = (y - preview.getTop()) / preview.getHeight();
+        if (u < 0 || u > 1 || v < 0 || v > 1 || handler == null) return;
+        focusRing.setX(x - dp(36));
+        focusRing.setY(y - dp(36));
+        focusRing.setScaleX(1.6f);
+        focusRing.setScaleY(1.6f);
+        focusRing.setAlpha(1f);
+        focusRing.animate().scaleX(1f).scaleY(1f).setDuration(220).withEndAction(
+                () -> focusRing.animate().alpha(0f).setStartDelay(700).setDuration(250).start()).start();
+        handler.post(() -> {
+            if (controls == null) return;
+            Rect area = controls.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            Integer facing = controls.get(CameraCharacteristics.LENS_FACING);
+            float a = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT ? 1 - u : u;
+            float sx, sy;
+            switch (controls.get(CameraCharacteristics.SENSOR_ORIENTATION)) {
+                case 90: sx = v; sy = 1 - a; break;
+                case 180: sx = 1 - a; sy = 1 - v; break;
+                case 270: sx = 1 - v; sy = a; break;
+                default: sx = a; sy = v;
+            }
+            int half = area.width() / 16;
+            int cx = Math.max(half, Math.min(area.width() - half - 1, Math.round(sx * area.width())));
+            int cy = Math.max(half, Math.min(area.height() - half - 1, Math.round(sy * area.height())));
+            focusArea = new MeteringRectangle[]{new MeteringRectangle(cx - half, cy - half,
+                    half * 2, half * 2, MeteringRectangle.METERING_WEIGHT_MAX - 1)};
+            applyPreview();
+        });
+    }
+
+    // ---------------------------------------------------------------- panorama
+
+    private void startPanorama() {
+        if (videoMode || !preview.isAvailable() || preview.getWidth() == 0) {
+            info.setText("Panorama works in photo mode.");
+            return;
+        }
+        cancelTimer();
+        panorama = new Panorama(540, Math.round(540f * preview.getHeight() / preview.getWidth()));
+        mark(panoChip, true);
+        info.setText("Turn slowly to the right. Press the shutter to finish.");
+        ui.post(panoramaStep);
+    }
+
+    private final Runnable panoramaStep = new Runnable() {
+        @Override
+        public void run() {
+            if (panorama == null || !preview.isAvailable()) return;
+            Bitmap frameNow = preview.getBitmap(panorama.width, panorama.height);
+            int[] pixels = new int[panorama.width * panorama.height];
+            frameNow.getPixels(pixels, 0, panorama.width, 0, 0, panorama.width, panorama.height);
+            frameNow.recycle();
+            int state = panorama.add(pixels);
+            if (state == Panorama.FULL) { stopPanorama(true); return; }
+            info.setText(state == Panorama.LOST ? "Slower. Go back a little."
+                    : "Panorama width " + panorama.resultWidth() + " px. Shutter to finish.");
+            ui.postDelayed(this, 100);
+        }
+    };
+
+    private void stopPanorama(boolean save) {
+        Panorama done = panorama;
+        if (done == null) return;
+        panorama = null;
+        ui.removeCallbacks(panoramaStep);
+        mark(panoChip, false);
+        if (!save || done.resultWidth() <= done.width) {
+            info.setText("Panorama cancelled");
+            return;
+        }
+        try {
+            Bitmap picture = Bitmap.createBitmap(done.result(), done.resultWidth(), done.height,
+                    Bitmap.Config.ARGB_8888);
+            Uri uri = extras.saveBitmap(picture, "PANO");
+            picture.recycle();
+            showThumbnail(uri);
+            info.setText("Panorama saved");
+        } catch (IOException | RuntimeException | OutOfMemoryError e) {
+            info.setText("Panorama failed: " + e.getMessage());
+        }
+    }
+
+    private void pressShutter() {
+        shutter.animate().scaleX(0.85f).scaleY(0.85f).setDuration(70).withEndAction(
+                () -> shutter.animate().scaleX(1f).scaleY(1f).setDuration(120).start()).start();
+        if (panorama != null) { stopPanorama(true); return; }
+        if (secondsLeft > 0) { cancelTimer(); return; }
+        if (videoMode || TIMERS[timerIndex] == 0) { fire(); return; }
+        secondsLeft = TIMERS[timerIndex];
+        tick();
+    }
+
+    private void tick() {
+        if (secondsLeft == 0) {
+            countdown.setText("");
+            fire();
+            return;
+        }
+        countdown.setText(String.valueOf(secondsLeft));
+        countdown.setScaleX(1.4f);
+        countdown.setScaleY(1.4f);
+        countdown.animate().scaleX(1f).scaleY(1f).setDuration(300).start();
+        ui.postDelayed(() -> { secondsLeft--; tick(); }, 1000);
+    }
+
+    private void cancelTimer() {
+        ui.removeCallbacksAndMessages(null);
+        secondsLeft = 0;
+        countdown.setText("");
+    }
+
+    private void fire() {
+        if (handler != null) handler.post(this::onShutter);
+    }
+
+    private void flipCamera() {
+        if (lenses.isEmpty()) return;
+        boolean front = lenses.get(lensIndex).front;
+        for (int i = 0; i < lenses.size(); i++) {
+            if (lenses.get(i).front != front) { selectLens(i); return; }
+        }
+    }
+
+    private void selectLens(int index) {
+        stopPanorama(false);
+        cancelTimer();
+        lensIndex = index;
+        zoom = downZoom = 1f;
+        focusArea = null;
+        zoomBar.setProgress(0);
+        buildLensRow();
+        reconfigure();
+    }
+
+    @Override
+    public boolean onKeyDown(int code, KeyEvent event) {
+        if (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.getRepeatCount() == 0) pressShutter();
+            return true;
+        }
+        return super.onKeyDown(code, event);
+    }
+
+    private void showThumbnail(Uri uri) {
+        try {
+            Bitmap small = getContentResolver().loadThumbnail(uri, new Size(200, 200), null);
+            runOnUiThread(() -> {
+                lastUri = uri;
+                thumbnail.setImageBitmap(small);
+                thumbnail.setScaleX(0.4f);
+                thumbnail.setScaleY(0.4f);
+                thumbnail.animate().scaleX(1f).scaleY(1f).setDuration(250).start();
+            });
+        } catch (IOException | RuntimeException ignored) {
+            // The file is saved even if the phone cannot draw a thumbnail of it.
+        }
+    }
+
+    private void openLast() {
+        if (lastUri == null) return;
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(lastUri, getContentResolver().getType(lastUri))
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        } catch (android.content.ActivityNotFoundException e) {
+            info.setText("No app can open this file. Find it in DCIM/RawCam.");
+        }
     }
 
     private int dp(int value) {
@@ -272,6 +642,12 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     private void setMode(boolean video) {
         if (videoMode == video) return;
+        stopPanorama(false);
+        cancelTimer();
+        formatChip.setVisibility(video ? View.GONE : View.VISIBLE);
+        timerChip.setVisibility(video ? View.GONE : View.VISIBLE);
+        preview.setAlpha(0f);
+        preview.animate().alpha(1f).setStartDelay(150).setDuration(300).start();
         videoMode = video;
         mark(photoTab, !video);
         mark(videoTab, video);
@@ -286,13 +662,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             final int index = i;
             TextView t = chip(lenses.get(i).label);
             mark(t, i == lensIndex);
-            t.setOnClickListener(v -> {
-                lensIndex = index;
-                zoom = 1f;
-                zoomBar.setProgress(0);
-                buildLensRow();
-                reconfigure();
-            });
+            t.setOnClickListener(v -> selectLens(index));
             lensRow.addView(t);
         }
     }
@@ -332,6 +702,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         float[] focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
         Size pixels = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
         String side = facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT ? "Front" : "Back";
+        lens.front = side.equals("Front");
         lens.label = side
                 + (focal != null && focal.length > 0 ? String.format(Locale.US, " %.1fmm", focal[0]) : "")
                 + (pixels != null ? " " + megapixels(pixels) : "");
@@ -368,6 +739,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     @Override
     protected void onPause() {
         orientationListener.disable();
+        stopPanorama(false);
+        cancelTimer();
         handler.post(this::close);
         thread.quitSafely();
         try { thread.join(); } catch (InterruptedException ignored) { }
@@ -447,14 +820,18 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 shape = videoSize;
                 note = "Video " + videoSize.getWidth() + "x" + videoSize.getHeight();
             } else {
-                Size jpeg = largest(map.getOutputSizes(ImageFormat.JPEG));
+                boolean heif = format == HEIF && map.getOutputSizes(ImageFormat.HEIC) != null;
+                int type = heif ? ImageFormat.HEIC : ImageFormat.JPEG;
+                stillExtension = heif ? ".heic" : ".jpg";
+                stillMime = heif ? "image/heic" : "image/jpeg";
+                Size jpeg = largest(map.getOutputSizes(type));
                 String maxNote = "";
                 if (maxRes) {
                     StreamConfigurationMap big =
                             chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION);
-                    Size full = big == null ? null : largest(big.getOutputSizes(ImageFormat.JPEG),
-                            big.getHighResolutionOutputSizes(ImageFormat.JPEG));
-                    Size high = largest(map.getHighResolutionOutputSizes(ImageFormat.JPEG));
+                    Size full = big == null ? null : largest(big.getOutputSizes(type),
+                            big.getHighResolutionOutputSizes(type));
+                    Size high = largest(map.getHighResolutionOutputSizes(type));
                     if (full != null) {
                         jpeg = full;
                         maxPixelMode = true;
@@ -466,26 +843,31 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 }
                 shape = jpeg;
 
-                jpegReader = ImageReader.newInstance(jpeg.getWidth(), jpeg.getHeight(), ImageFormat.JPEG, 2);
-                jpegReader.setOnImageAvailableListener(r -> onImage(r, false), handler);
-                OutputConfiguration still = new OutputConfiguration(jpegReader.getSurface());
-                if (maxPixelMode)
-                    still.addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
-                outputs.add(still);
-
-                // RAW only in normal mode: max resolution plus RAW is refused by many phones.
-                if (!maxRes && has(chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),
+                Size raw = null;
+                if (!maxRes && format >= JPEG_RAW && has(chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),
                         CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)) {
-                    Size raw = largest(map.getOutputSizes(ImageFormat.RAW_SENSOR));
-                    if (raw != null) {
-                        rawReader = ImageReader.newInstance(raw.getWidth(), raw.getHeight(),
-                                ImageFormat.RAW_SENSOR, 2);
-                        rawReader.setOnImageAvailableListener(r -> onImage(r, true), handler);
-                        outputs.add(new OutputConfiguration(rawReader.getSurface()));
-                    }
+                    raw = largest(map.getOutputSizes(ImageFormat.RAW_SENSOR));
                 }
-                note = megapixels(jpeg) + " " + jpeg.getWidth() + "x" + jpeg.getHeight()
-                        + (rawReader != null ? " + RAW" : maxRes ? " JPEG" : " (no RAW)") + maxNote;
+                if (format != RAW_ONLY || raw == null) {
+                    jpegReader = ImageReader.newInstance(jpeg.getWidth(), jpeg.getHeight(), type, 2);
+                    jpegReader.setOnImageAvailableListener(r -> onImage(r, false), handler);
+                    OutputConfiguration still = new OutputConfiguration(jpegReader.getSurface());
+                    if (maxPixelMode)
+                        still.addSensorPixelModeUsed(CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
+                    outputs.add(still);
+                }
+                if (raw != null) {
+                    rawReader = ImageReader.newInstance(raw.getWidth(), raw.getHeight(),
+                            ImageFormat.RAW_SENSOR, 2);
+                    rawReader.setOnImageAvailableListener(r -> onImage(r, true), handler);
+                    outputs.add(new OutputConfiguration(rawReader.getSurface()));
+                }
+                Size shown = jpegReader != null ? jpeg : raw;
+                note = megapixels(shown) + " " + shown.getWidth() + "x" + shown.getHeight() + " "
+                        + (jpegReader == null ? "RAW" : (heif ? "HEIF" : "JPEG") + (raw != null ? " + RAW" : ""))
+                        + maxNote;
+                if (format >= JPEG_RAW && raw == null) note += " (RAW unavailable here)";
+                if (format == HEIF && !heif) note += " (HEIF unavailable here)";
             }
 
             outputs.add(0, new OutputConfiguration(preparePreview(map, shape)));
@@ -608,6 +990,31 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         b.set(CaptureRequest.CONTROL_AE_MODE, ae);
         b.set(CaptureRequest.FLASH_MODE, torch);
 
+        int[] whiteBalance = {CameraMetadata.CONTROL_AWB_MODE_AUTO, CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT,
+                CameraMetadata.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT, CameraMetadata.CONTROL_AWB_MODE_INCANDESCENT,
+                CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT};
+        setIfSupported(b, CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES,
+                CaptureRequest.CONTROL_AWB_MODE, whiteBalance[extras.get("wb")]);
+        if (video) {
+            setIfSupported(b, CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, extras.get("stable") == 0
+                            ? CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                            : CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+        }
+
+        MeteringRectangle[] area = focusArea;
+        if (area != null) {
+            Integer af = controls.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
+            Integer aeMax = controls.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE);
+            if (af != null && af > 0) b.set(CaptureRequest.CONTROL_AF_REGIONS, area);
+            if (aeMax != null && aeMax > 0) b.set(CaptureRequest.CONTROL_AE_REGIONS, area);
+        }
+        Range<Integer> steps = controls.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+        Rational step = controls.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+        if (steps != null && step != null && step.floatValue() > 0)
+            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                    steps.clamp(Math.round(ev / step.floatValue())));
+
         Range<Float> range = controls.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
         if (range != null) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, range.clamp(zoom));
     }
@@ -652,7 +1059,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             else startRecording();
             return;
         }
-        if (stage != IDLE || jpegReader == null) return;
+        if (stage != IDLE || (jpegReader == null && rawReader == null)) return;
         final int mine = ++shot;
         stage = FOCUS;
         show("Hold still");
@@ -716,26 +1123,35 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private void takePicture() {
         if (session == null) return;
         stage = CAPTURE;
+        if (extras.get("sound") == 0) sound.play(MediaActionSound.SHUTTER_CLICK);
+        runOnUiThread(() -> {
+            blink.setAlpha(1f);
+            blink.animate().alpha(0f).setDuration(250).start();
+        });
         try {
             CaptureRequest.Builder b = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
-            b.addTarget(jpegReader.getSurface());
+            if (jpegReader != null) b.addTarget(jpegReader.getSurface());
             if (rawReader != null) b.addTarget(rawReader.getSurface());
             applyControls(b, false);
             if (maxPixelMode)
                 b.set(CaptureRequest.SENSOR_PIXEL_MODE, CaptureRequest.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
 
-            // Turn down the phone's processing where allowed. This affects JPEG, not RAW pixels.
+            // These settings affect JPEG and HEIF, never the RAW pixels.
+            boolean minimal = extras.get("processing") == 1;
             b.set(CaptureRequest.CONTROL_EFFECT_MODE, CaptureRequest.CONTROL_EFFECT_MODE_OFF);
             setIfSupported(b, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES,
-                    CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF);
+                    CaptureRequest.NOISE_REDUCTION_MODE, minimal ? CameraMetadata.NOISE_REDUCTION_MODE_OFF
+                            : CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY);
             setIfSupported(b, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES,
-                    CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF);
-            if (has(controls.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES),
+                    CaptureRequest.EDGE_MODE, minimal ? CameraMetadata.EDGE_MODE_OFF
+                            : CameraMetadata.EDGE_MODE_HIGH_QUALITY);
+            if (minimal && has(controls.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES),
                     CameraMetadata.TONEMAP_MODE_PRESET_CURVE)) {
                 b.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_PRESET_CURVE);
                 b.set(CaptureRequest.TONEMAP_PRESET_CURVE, CaptureRequest.TONEMAP_PRESET_CURVE_SRGB);
             }
-            b.set(CaptureRequest.JPEG_QUALITY, (byte) 100);
+            int[] quality = {100, 95, 90};
+            b.set(CaptureRequest.JPEG_QUALITY, (byte) quality[extras.get("quality")]);
             b.set(CaptureRequest.JPEG_ORIENTATION, rotation());
 
             final int mine = shot;
@@ -782,30 +1198,36 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     }
 
     private void saveWhenComplete() {
-        if (stage != CAPTURE || result == null || jpegImage == null
+        if (stage != CAPTURE || result == null || (jpegReader != null && jpegImage == null)
                 || (rawReader != null && rawImage == null)) return;
         String name = newName();
         try {
-            final Image jpeg = jpegImage;
-            save(name + ".jpg", "image/jpeg", out -> {
-                ByteBuffer buffer = jpeg.getPlanes()[0].getBuffer();
-                byte[] bytes = new byte[buffer.remaining()];
-                buffer.get(bytes);
-                out.write(bytes);
-            });
+            Uri saved = null;
+            if (jpegImage != null) {
+                final Image still = jpegImage;
+                saved = save(name + stillExtension, stillMime, out -> {
+                    ByteBuffer buffer = still.getPlanes()[0].getBuffer();
+                    byte[] bytes = new byte[buffer.remaining()];
+                    buffer.get(bytes);
+                    out.write(bytes);
+                });
+                extras.applyLook(saved);
+            }
             if (rawImage != null) {
                 CaptureResult metadata = physicalId == null ? result
                         : result.getPhysicalCameraTotalResults().get(physicalId);
-                if (metadata == null) throw new IOException("JPEG saved, but no RAW metadata for this lens");
+                if (metadata == null) throw new IOException("no RAW metadata for this lens");
                 try (DngCreator dng = new DngCreator(chars, metadata)) {
                     int degrees = rotation();
                     // EXIF orientation values: 1 = none, 6 = 90, 3 = 180, 8 = 270.
                     dng.setOrientation(degrees == 90 ? 6 : degrees == 180 ? 3 : degrees == 270 ? 8 : 1);
                     final Image raw = rawImage;
-                    save(name + ".dng", "image/x-adobe-dng", out -> dng.writeImage(out, raw));
+                    Uri dngUri = save(name + ".dng", "image/x-adobe-dng", out -> dng.writeImage(out, raw));
+                    if (saved == null) saved = dngUri;
                 }
             }
-            finishShot(rawImage == null ? "Saved JPEG to DCIM/RawCam" : "Saved JPEG + RAW to DCIM/RawCam");
+            showThumbnail(saved);
+            finishShot("Saved to DCIM/RawCam");
         } catch (IOException | RuntimeException e) {
             finishShot("Save failed: " + e.getMessage());
         }
@@ -826,7 +1248,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         getContentResolver().update(uri, values, null, null);
     }
 
-    private void save(String name, String mime, Writer writer) throws IOException {
+    private Uri save(String name, String mime, Writer writer) throws IOException {
         ContentResolver resolver = getContentResolver();
         Uri uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, pendingValues(name, mime));
         if (uri == null) throw new IOException("could not create " + name);
@@ -838,6 +1260,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             if (!done) resolver.delete(uri, null, null);
         }
         publish(uri);
+        return uri;
     }
 
     private void releaseImages() {
@@ -871,7 +1294,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private Size chooseVideoSize(StreamConfigurationMap map) {
         Size best = null;
         for (Size s : map.getOutputSizes(MediaRecorder.class)) {
-            if (s.getWidth() > 3840 || s.getWidth() * 9 != s.getHeight() * 16) continue;
+            if (s.getWidth() > new int[]{3840, 1920, 1280}[extras.get("video")] || s.getWidth() * 9 != s.getHeight() * 16) continue;
             if (best == null || s.getWidth() > best.getWidth()) best = s;
         }
         return best != null ? best : largest(map.getOutputSizes(MediaRecorder.class));
@@ -946,7 +1369,10 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         } catch (IOException ignored) { }
         videoFile = null;
         if (videoUri != null) {
-            if (good) publish(videoUri);
+            if (good) {
+                publish(videoUri);
+                showThumbnail(videoUri);
+            }
             else getContentResolver().delete(videoUri, null, null);
         }
         videoUri = null;
@@ -993,6 +1419,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     }
 
     private void show(String value) {
+        Report.note(value);
         runOnUiThread(() -> info.setText(value));
     }
 }
