@@ -12,6 +12,23 @@ android {
         targetSdk 35
         versionCode 1
         versionName "1.0"
+        // 64-bit ARM only (Realme 8 5G and most Android 13+ phones). Keeps the app small.
+        ndk { abiFilters "arm64-v8a" }
+    }
+
+    buildTypes {
+        release {
+            // No key setup needed: signed with the build machine's debug key.
+            signingConfig signingConfigs.debug
+            // Remove unused code and resources.
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt")
+        }
+    }
+
+    lint {
+        checkReleaseBuilds false
     }
 
     compileOptions {

@@ -101,6 +101,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private LinearLayout proPanel;
     private static final int FRAMES = 6, UPSCALE_FRAMES = 8;
     private volatile boolean upscaling;
+    private volatile boolean hdr, bracket;
+    private boolean slow, highSpeed;   // camera thread only
     private volatile boolean detail, merging;
     private final List<byte[]> burst = new ArrayList<>();  // camera thread only
     private int wanted = FRAMES;                          // camera thread only
@@ -509,6 +511,12 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             proPanel.setVisibility(proPanel.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
             ui.post(() -> showSheet(false));
         });
+        tile(light, "HDR", hdr, () -> {
+            hdr = !hdr;
+            syncBurst();
+            reconfigure();
+            if (hdr) say("HDR: 3 shots, JPEG only, no flash. Hold still.");
+        });
         tile(light, "Macro", macro, () -> {
             macro = !macro;
             refreshPreview();
@@ -617,6 +625,12 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         buildLensRow();
     }
 
+    /** HDR and Detail both capture several frames and save one JPEG. */
+    private void syncBurst() {
+        bracket = hdr && uiMode == PHOTO;
+        detail = bracket || uiMode == DETAIL;
+    }
+
     private void selectMode(int next) {
         next = Math.max(0, Math.min(MODES.length - 1, next));
         if (next == uiMode) return;
@@ -632,13 +646,14 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         preview.animate().cancel();
         preview.setAlpha(0.2f);
         preview.animate().alpha(1f).setDuration(350).start();
-        if (video != videoMode || detail != (next == DETAIL)) {
+        boolean before = detail;
+        syncBurst();
+        if (video != videoMode || before != detail) {
             videoMode = video;
-            detail = next == DETAIL;
             reconfigure();
         }
         syncUpscale();
-        if (detail) say(upscaling ? "2x upscale: hold in your hands, as steady as you can"
+        if (next == DETAIL) say(upscaling ? "2x upscale: hold in your hands, as steady as you can"
                 : "Merges 6 frames. Hold still for a second.");
         if (next == PANO) say("Press the shutter, then turn slowly to the right");
         if (next == SCAN) say("Point at a code and press the shutter");
@@ -1094,6 +1109,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             closeReaders();
             maxPixelMode = false;
+            highSpeed = false;
             String note;
             Size shape;
             List<OutputConfiguration> outputs = new ArrayList<>();
@@ -1200,7 +1216,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         session = null;
         for (OutputConfiguration output : outputs)
             if (physicalId != null) output.setPhysicalCameraId(physicalId);
-        camera.createCaptureSession(new SessionConfiguration(SessionConfiguration.SESSION_REGULAR,
+        camera.createCaptureSession(new SessionConfiguration(highSpeed
+                ? SessionConfiguration.SESSION_HIGH_SPEED : SessionConfiguration.SESSION_REGULAR,
                 outputs, handler::post, new CameraCaptureSession.StateCallback() {
             public void onConfigured(CameraCaptureSession s) {
                 if (mine != generation || serial != sessionSerial) return;
@@ -1329,7 +1346,15 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         if (session == null || request == null) return;
         try {
             applyControls(request, videoMode);
-            session.setRepeatingRequest(request.build(), watcher, handler);
+            if (session instanceof CameraConstrainedHighSpeedCaptureSession) {
+                request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(120, 120));
+                request.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+                session.setRepeatingBurst(((CameraConstrainedHighSpeedCaptureSession) session)
+                        .createHighSpeedRequestList(request.build()), watcher, handler);
+            } else {
+                session.setRepeatingRequest(request.build(), watcher, handler);
+            }
         } catch (CameraAccessException | RuntimeException e) {
             show("Preview failed: " + e.getMessage());
         }
@@ -1476,7 +1501,13 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 burst.clear();
                 List<CaptureRequest> requests = new ArrayList<>();
                 wanted = upscaling ? UPSCALE_FRAMES : FRAMES;
-                for (int i = 0; i < wanted; i++) requests.add(b.build());
+                if (bracket && has(controls.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),
+                        CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)) {
+                    wanted = 3;
+                    addBracket(b, requests);
+                } else {
+                    for (int i = 0; i < wanted; i++) requests.add(b.build());
+                }
                 session.captureBurst(requests, new CameraCaptureSession.CaptureCallback() {
                     @Override
                     public void onCaptureFailed(CameraCaptureSession s, CaptureRequest q, CaptureFailure f) {
@@ -1525,11 +1556,30 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         saveWhenComplete();
     }
 
+    /** Dark, normal and bright exposures of the same scene. */
+    private void addBracket(CaptureRequest.Builder b, List<CaptureRequest> requests) {
+        Range<Integer> isoRange = controls.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+        Range<Long> timeRange = controls.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+        b.set(CaptureRequest.CONTROL_AE_LOCK, false);
+        b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF);
+        for (double factor : new double[]{0.25, 1, 3}) {
+            double time = autoExposure * factor, iso = autoIso;
+            if (time > 125_000_000) {  // longer than 1/8 s blurs in the hand: raise ISO instead
+                iso *= time / 125_000_000;
+                time = 125_000_000;
+            }
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, timeRange.clamp((long) time));
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, isoRange.clamp((int) iso));
+            requests.add(b.build());
+        }
+    }
+
     private void mergeBurst() {
         final List<byte[]> frames = new ArrayList<>(burst);
         burst.clear();
         final int turn = rotation();
         final boolean enlarge = wanted == UPSCALE_FRAMES;
+        final boolean fused = wanted == 3;
         merging = true;
         finishShot("Processing, you can keep the app open");
         merger.execute(() -> {
@@ -1540,7 +1590,13 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 List<int[]> crops = new ArrayList<>();
                 for (byte[] bytes : frames) {
                     Bitmap one = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-                    if (enlarge) {
+                    if (fused) {
+                        width = one.getWidth();
+                        height = one.getHeight();
+                        int[] whole = new int[width * height];
+                        one.getPixels(whole, 0, width, 0, 0, width, height);
+                        crops.add(whole);
+                    } else if (enlarge) {
                         // Keep only the centre half of each frame.
                         width = one.getWidth() / 2 * 2;
                         height = one.getHeight() / 2 * 2;
@@ -1562,7 +1618,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                     one.recycle();
                 }
                 pixels = null;
-                int[] result = enlarge ? SuperRes.upscale(crops, width / 2, height / 2) : merge.finish(0.6f);
+                int[] result = fused ? Fuse.fuse(crops.toArray(new int[0][]), 1, width, height)
+                        : enlarge ? SuperRes.upscale(crops, width / 2, height / 2) : merge.finish(0.6f);
                 crops.clear();
                 Bitmap full = Bitmap.createBitmap(result, width, height, Bitmap.Config.ARGB_8888);
                 merge = null;
@@ -1571,10 +1628,10 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                     matrix.postRotate(turn);
                     full = Bitmap.createBitmap(full, 0, 0, width, height, matrix, true);
                 }
-                Uri uri = extras.saveBitmap(full, enlarge ? "UPSCALE" : "DETAIL");
+                Uri uri = extras.saveBitmap(full, fused ? "HDR" : enlarge ? "UPSCALE" : "DETAIL");
                 full.recycle();
                 showThumbnail(uri);
-                show("Detail photo saved");
+                show("Photo saved");
                 extras.applyLook(uri);
             } catch (IOException | RuntimeException | OutOfMemoryError e) {
                 show("Detail processing failed: " + e);
@@ -1747,12 +1804,36 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         return null;
     }
 
+    private Size slowSize(StreamConfigurationMap map) {
+        if (!has(controls.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO))
+            return null;
+        for (Size wanted : new Size[]{new Size(1920, 1080), new Size(1280, 720)}) {
+            for (Size s : map.getHighSpeedVideoSizes()) {
+                if (!s.equals(wanted)) continue;
+                for (Range<Integer> r : map.getHighSpeedVideoFpsRangesFor(s))
+                    if (r.getLower() == 120 && r.getUpper() == 120) return s;
+            }
+        }
+        return null;
+    }
+
     /** Sets videoFps and returns the size: the chosen mode, or the best one this camera can do. */
     private Size chooseVideoSize(StreamConfigurationMap map) {
         // {width, fps}, in the same order as the setting. "Best" comes first.
-        int[][] modes = {{0, 30}, {3840, 30}, {2560, 30}, {1920, 60}, {1920, 30}, {1280, 30}};
+        int[][] modes = {{0, 30}, {3840, 30}, {2560, 30}, {1920, 60}, {1920, 30}, {1280, 30}, {0, 30}};
         int[] wish = modes[extras.get("videomode")];
         videoNote = "";
+        slow = false;
+        if (extras.get("videomode") == 6) {
+            Size fast = slowSize(map);
+            if (fast != null) {
+                slow = true;
+                videoFps = 120;
+                return fast;
+            }
+            videoNote = " (slow motion isn't available on this camera)";
+        }
         if (wish[0] != 0) {
             Size size = usable(map, wish[0], wish[1]);
             if (size != null) {
@@ -1777,7 +1858,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             if (videoUri == null) throw new IOException("could not create the video file");
             videoFile = getContentResolver().openFileDescriptor(videoUri, "rw");
 
-            boolean sound = hasPermission(Manifest.permission.RECORD_AUDIO);
+            boolean sound = !slow && hasPermission(Manifest.permission.RECORD_AUDIO);
             recorder = new MediaRecorder(this);
             if (sound) recorder.setAudioSource(MediaRecorder.AudioSource.CAMCORDER);
             recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
@@ -1786,7 +1867,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             recorder.setVideoEncoder(videoSize.getWidth() > 1920
                     ? MediaRecorder.VideoEncoder.HEVC : MediaRecorder.VideoEncoder.H264);
             recorder.setVideoSize(videoSize.getWidth(), videoSize.getHeight());
-            recorder.setVideoFrameRate(videoFps);
+            recorder.setVideoFrameRate(slow ? 30 : videoFps);
+            if (slow) recorder.setCaptureRate(120);  // plays back four times slower
             int width = videoSize.getWidth();
             recorder.setVideoEncodingBitRate(width >= 3840 ? 48_000_000 : width > 1920 ? 32_000_000
                     : width > 1280 ? (videoFps == 60 ? 26_000_000 : 17_000_000) : 10_000_000);
@@ -1802,6 +1884,9 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             List<OutputConfiguration> outputs = new ArrayList<>();
             outputs.add(new OutputConfiguration(preparePreview(map, videoSize)));
+            // High-speed sessions need the preview at exactly the recording size.
+            if (slow) preview.getSurfaceTexture().setDefaultBufferSize(videoSize.getWidth(), videoSize.getHeight());
+            highSpeed = slow;
             outputs.add(new OutputConfiguration(record));
             createSession(outputs, () -> {
                 startRepeating(CameraDevice.TEMPLATE_RECORD, record);

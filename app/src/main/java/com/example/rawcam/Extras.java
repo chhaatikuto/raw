@@ -57,7 +57,7 @@ final class Extras {
             {"processing", "Photo · Processing", "Phone's best", "Minimal"},
             {"quality", "Photo · JPEG quality", "100", "95", "90"},
             {"wb", "Photo · White balance", "Auto", "Daylight", "Cloudy", "Indoor bulb", "Tube light"},
-            {"videomode", "Video · Resolution and frame rate", "Best", "4K 30", "1440p 30", "1080p 60", "1080p 30", "720p 30"},
+            {"videomode", "Video · Resolution and frame rate", "Best", "4K 30", "1440p 30", "1080p 60", "1080p 30", "720p 30", "Slow motion"},
             {"stable", "Video · Stabilisation", "On", "Off"},
             {"sound", "General · Shutter sound", "On", "Off"},
             {"level", "General · Level line", "Off", "On"},
