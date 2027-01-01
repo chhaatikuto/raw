@@ -2,104 +2,28 @@ package com.example.rawcam;
 
 import android.animation.ValueAnimator;
 import android.content.Context;
-import android.graphics.Bitmap;
-import android.graphics.BitmapShader;
 import android.graphics.Canvas;
-import android.graphics.ColorFilter;
-import android.graphics.LinearGradient;
-import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
-import android.graphics.PixelFormat;
 import android.graphics.RectF;
-import android.graphics.Shader;
-import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.view.View;
 
-import java.util.ArrayList;
-import java.util.List;
-
-/** RawCam's own look: frosted panels, line icons and a morphing shutter. */
+/** RawCam's own look: flat black panels, line icons and a morphing shutter. */
 final class Style {
     static final int ACCENT = 0xffffd60a;
 
-    private Bitmap backdrop;
-    private View preview;
-    private final List<View> panels = new ArrayList<>();
-
-    void update(Bitmap blurred, View previewView) {
-        backdrop = blurred;
-        preview = previewView;
-        for (View v : panels) if (v.isShown()) v.invalidate();
-    }
-
-    void frost(View view, float radius, boolean selected) {
-        view.setBackground(new Glass(view, radius, selected));
-        if (!panels.contains(view)) panels.add(view);
-    }
-
-    void forget(View view) {
-        panels.remove(view);
-    }
-
-    private final class Glass extends Drawable {
-        private final View host;
-        private final float radius;
-        private final boolean selected;
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-        private final RectF box = new RectF();
-
-        Glass(View host, float radius, boolean selected) {
-            this.host = host;
-            this.radius = radius;
-            this.selected = selected;
-        }
-
-        @Override
-        public void draw(Canvas canvas) {
-            box.set(getBounds());
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(0xff000000);
-            if (backdrop != null && preview != null) {
-                // Show the part of the blurred picture that lies behind this panel.
-                int[] at = new int[2], pv = new int[2];
-                host.getLocationInWindow(at);
-                preview.getLocationInWindow(pv);
-                float cx = at[0] + host.getWidth() / 2f, cy = at[1] + host.getHeight() / 2f;
-                boolean over = cx > pv[0] && cx < pv[0] + preview.getWidth()
-                        && cy > pv[1] && cy < pv[1] + preview.getHeight();
-                View area = over ? preview : host.getRootView();
-                float left = over ? pv[0] : 0, top = over ? pv[1] : 0;
-                BitmapShader shader = new BitmapShader(backdrop, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
-                Matrix m = new Matrix();
-                m.setScale((float) area.getWidth() / backdrop.getWidth(),
-                        (float) area.getHeight() / backdrop.getHeight());
-                m.postTranslate(left - at[0], top - at[1]);
-                shader.setLocalMatrix(m);
-                paint.setShader(shader);
-            }
-            canvas.drawRoundRect(box, radius, radius, paint);
-            paint.setShader(null);
-            paint.setColor(selected ? 0xe6ffd60a : 0x59202024);
-            canvas.drawRoundRect(box, radius, radius, paint);
-            // Bright upper rim, like light on the edge of glass.
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(2.5f);
-            paint.setShader(new LinearGradient(0, box.top, 0, box.bottom, 0x90ffffff, 0x14ffffff,
-                    Shader.TileMode.CLAMP));
-            box.inset(1.5f, 1.5f);
-            canvas.drawRoundRect(box, radius, radius, paint);
-            paint.setShader(null);
-        }
-
-        @Override public void setAlpha(int alpha) { }
-        @Override public void setColorFilter(ColorFilter filter) { }
-        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+    /** Flat fill: cheap to draw and black pixels stay off on OLED screens. */
+    void panel(View view, float radius, boolean selected) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(selected ? ACCENT : 0xff161616);
+        shape.setCornerRadius(radius);
+        view.setBackground(shape);
     }
 
     static final int FLASH = 0, MORE = 1, FLIP = 2;
 
-    /** A small line icon in a frosted circle. */
+    /** A small line icon in a dark circle. */
     static final class Icon extends View {
         private final int kind;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);

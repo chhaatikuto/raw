@@ -1,7 +1,6 @@
 package com.example.rawcam;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
@@ -16,7 +15,19 @@ import android.graphics.ImageDecoder;
 import android.graphics.Paint;
 import android.net.Uri;
 import android.provider.MediaStore;
+import android.app.Dialog;
+import android.graphics.drawable.GradientDrawable;
+import android.speech.tts.TextToSpeech;
 import android.util.Patterns;
+import android.view.Gravity;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import android.widget.Toast;
 
 import com.google.mlkit.vision.barcode.BarcodeScanner;
@@ -40,6 +51,7 @@ final class Extras {
     // Each setting: key, title, then its choices. The first choice is the default.
     private static final String[][] SETTINGS = {
             {"style", "Photo · Colour look (extra copy)", "Vivid", "Contrast", "Warm", "Black and white", "Off"},
+            {"maker", "Photo · Chip multi-frame (experimental)", "Off", "On"},
             {"scene", "Photo · Scene", "Auto", "HDR (hold still)", "Night"},
             {"processing", "Photo · Processing", "Phone's best", "Minimal"},
             {"quality", "Photo · JPEG quality", "100", "95", "90"},
@@ -63,24 +75,87 @@ final class Extras {
         return prefs.getInt(key, 0);
     }
 
+    private static final java.util.Map<String, String> HELP = java.util.Map.of(
+            "style", "Saves a second, coloured copy",
+            "maker", "Asks the phone's chip to merge frames, if it allows apps to",
+            "processing", "Minimal keeps more grain and less sharpening",
+            "scene", "Uses the phone's HDR or night tuning");
+
+    /** A plain black page: every choice is visible and one tap away. */
     void showSettings(Runnable changed) {
-        String[] rows = new String[SETTINGS.length];
-        for (int i = 0; i < rows.length; i++)
-            rows[i] = SETTINGS[i][1] + ": " + SETTINGS[i][2 + get(SETTINGS[i][0])];
-        new AlertDialog.Builder(activity).setTitle("Settings")
-                .setItems(rows, (d, which) -> {
-                    String[] s = SETTINGS[which];
-                    String[] choices = new String[s.length - 2];
-                    System.arraycopy(s, 2, choices, 0, choices.length);
-                    new AlertDialog.Builder(activity).setTitle(s[1])
-                            .setSingleChoiceItems(choices, get(s[0]), (inner, choice) -> {
-                                prefs.edit().putInt(s[0], choice).apply();
-                                inner.dismiss();
-                                changed.run();
-                                showSettings(changed);
-                            }).show();
-                })
-                .setPositiveButton("Done", null).show();
+        Dialog dialog = new Dialog(activity, android.R.style.Theme_Material_NoActionBar);
+        LinearLayout page = new LinearLayout(activity);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(20), dp(16), dp(20), dp(32));
+        ScrollView scroll = new ScrollView(activity);
+        scroll.setBackgroundColor(0xff000000);
+        scroll.setFitsSystemWindows(true);
+        scroll.addView(page);
+
+        TextView done = label("Done", 16, Style.ACCENT);
+        done.setGravity(Gravity.END);
+        done.setPadding(0, dp(8), 0, dp(8));
+        done.setOnClickListener(v -> dialog.dismiss());
+        page.addView(done);
+        page.addView(label("Settings", 30, 0xffffffff));
+
+        String section = "";
+        for (String[] s : SETTINGS) {
+            String[] title = s[1].split(" · ", 2);
+            if (!title[0].equals(section)) {
+                section = title[0];
+                TextView head = label(section.toUpperCase(Locale.ROOT), 12, Style.ACCENT);
+                head.setPadding(0, dp(24), 0, 0);
+                page.addView(head);
+            }
+            TextView name = label(title[1], 16, 0xffffffff);
+            name.setPadding(0, dp(14), 0, dp(2));
+            page.addView(name);
+            if (HELP.containsKey(s[0])) page.addView(label(HELP.get(s[0]), 12, 0xff8e8e93));
+
+            LinearLayout choices = new LinearLayout(activity);
+            HorizontalScrollView sideways = new HorizontalScrollView(activity);
+            sideways.setHorizontalScrollBarEnabled(false);
+            sideways.addView(choices);
+            for (int i = 2; i < s.length; i++) {
+                final int choice = i - 2;
+                TextView option = label(s[i], 13, 0xffffffff);
+                option.setPadding(dp(14), dp(8), dp(14), dp(8));
+                paint(option, choice == get(s[0]));
+                option.setOnClickListener(v -> {
+                    prefs.edit().putInt(s[0], choice).apply();
+                    for (int j = 0; j < choices.getChildCount(); j++)
+                        paint((TextView) choices.getChildAt(j), j == choice);
+                });
+                LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
+                p.setMargins(0, dp(6), dp(8), 0);
+                choices.addView(option, p);
+            }
+            page.addView(sideways);
+        }
+        dialog.setContentView(scroll);
+        dialog.setOnDismissListener(d -> changed.run());
+        dialog.show();
+    }
+
+    private int dp(int value) {
+        return Math.round(value * activity.getResources().getDisplayMetrics().density);
+    }
+
+    private TextView label(String value, int size, int color) {
+        TextView t = new TextView(activity);
+        t.setText(value);
+        t.setTextSize(size);
+        t.setTextColor(color);
+        return t;
+    }
+
+    private void paint(TextView option, boolean selected) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(selected ? Style.ACCENT : 0xff161616);
+        shape.setCornerRadius(dp(18));
+        option.setBackground(shape);
+        option.setTextColor(selected ? 0xff000000 : 0xffffffff);
     }
 
     // ------------------------------------------------------------ scanning
@@ -109,6 +184,8 @@ final class Extras {
                 .addOnCompleteListener(t -> reader.close());
     }
 
+    private TextToSpeech voice;
+
     /** Nothing opens by itself: the person sees the content first and chooses. */
     private void showResult(String title, String value) {
         if (activity.isFinishing() || activity.isDestroyed()) return;
@@ -116,20 +193,87 @@ final class Extras {
             toast("Nothing found. Move closer and hold steady.");
             return;
         }
-        boolean link = (value.startsWith("http://") || value.startsWith("https://"))
-                && Patterns.WEB_URL.matcher(value).matches();
-        new AlertDialog.Builder(activity).setTitle(title).setMessage(value)
-                .setPositiveButton("Copy", (d, w) -> {
-                    activity.getSystemService(ClipboardManager.class)
-                            .setPrimaryClip(ClipData.newPlainText(title, value));
-                    toast("Copied");
-                })
-                .setNegativeButton(link ? "Open link" : "Search Google", (d, w) -> open(link ? value
-                        : "https://www.google.com/search?q=" + Uri.encode(value)))
-                .setNeutralButton("Share", (d, w) -> activity.startActivity(Intent.createChooser(
-                        new Intent(Intent.ACTION_SEND).setType("text/plain")
-                                .putExtra(Intent.EXTRA_TEXT, value), "Share")))
-                .show();
+        List<String> names = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+        names.add("Copy");
+        actions.add(() -> {
+            activity.getSystemService(ClipboardManager.class)
+                    .setPrimaryClip(ClipData.newPlainText(title, value));
+            toast("Copied");
+        });
+        names.add("Read aloud");
+        actions.add(() -> speak(value));
+
+        Matcher link = Patterns.WEB_URL.matcher(value);
+        if (link.find()) {
+            String found = link.group();
+            String address = found.startsWith("http") ? found : "https://" + found;
+            names.add("Open " + found);
+            actions.add(() -> open(address));
+        }
+        Matcher mail = Patterns.EMAIL_ADDRESS.matcher(value);
+        if (mail.find()) {
+            String found = mail.group();
+            names.add("Email " + found);
+            actions.add(() -> open("mailto:" + found));
+        }
+        Matcher phone = Pattern.compile("\\+?\\d[\\d -]{8,14}\\d").matcher(value);
+        if (phone.find()) {
+            String found = phone.group();
+            names.add("Dial " + found);  // opens the dialler; the person presses call
+            actions.add(() -> open("tel:" + Uri.encode(found)));
+        }
+        names.add("Search Google");
+        actions.add(() -> open("https://www.google.com/search?q=" + Uri.encode(value)));
+        names.add("Share");
+        actions.add(() -> activity.startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND)
+                .setType("text/plain").putExtra(Intent.EXTRA_TEXT, value), "Share")));
+
+        LinearLayout page = new LinearLayout(activity);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setPadding(dp(20), dp(16), dp(20), dp(24));
+        page.setBackgroundColor(0xff000000);
+        Dialog dialog = new Dialog(activity, android.R.style.Theme_Material_NoActionBar);
+        TextView content = label(value, 17, 0xffffffff);
+        content.setTextIsSelectable(true);
+        page.addView(label(title, 28, 0xffffffff));
+        page.addView(content);
+        for (int i = 0; i < names.size(); i++) {
+            Runnable action = actions.get(i);
+            TextView button = label(names.get(i), 15, 0xffffffff);
+            button.setPadding(dp(18), dp(14), dp(18), dp(14));
+            paint(button, false);
+            button.setOnClickListener(v -> action.run());
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+            p.topMargin = dp(8);
+            page.addView(button, p);
+        }
+        ScrollView scroll = new ScrollView(activity);
+        scroll.setBackgroundColor(0xff000000);
+        scroll.setFitsSystemWindows(true);
+        scroll.addView(page);
+        dialog.setContentView(scroll);
+        dialog.setOnDismissListener(d -> stopSpeaking());
+        dialog.show();
+    }
+
+    private void speak(String value) {
+        stopSpeaking();
+        boolean hindi = value.codePoints().anyMatch(c -> c >= 0x900 && c <= 0x97F);
+        voice = new TextToSpeech(activity, status -> {
+            if (status != TextToSpeech.SUCCESS || voice == null) {
+                toast("No speech engine available");
+                return;
+            }
+            voice.setLanguage(hindi ? new Locale("hi", "IN") : Locale.getDefault());
+            voice.speak(value.substring(0, Math.min(value.length(), TextToSpeech.getMaxSpeechInputLength())),
+                    TextToSpeech.QUEUE_FLUSH, null, "read");
+        });
+    }
+
+    private void stopSpeaking() {
+        if (voice != null) voice.shutdown();
+        voice = null;
     }
 
     private void open(String address) {

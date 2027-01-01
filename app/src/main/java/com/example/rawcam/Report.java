@@ -126,6 +126,10 @@ final class Report {
                 out.append(key.getName()).append(" = unreadable\n");
             }
         }
+        out.append("Maker request settings:");
+        for (android.hardware.camera2.CaptureRequest.Key<?> key : c.getAvailableCaptureRequestKeys())
+            if (!key.getName().startsWith("android.")) out.append(' ').append(key.getName());
+        out.append('\n');
         sizes("Normal", c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP), out);
         sizes("Maximum resolution", c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION), out);
         try {

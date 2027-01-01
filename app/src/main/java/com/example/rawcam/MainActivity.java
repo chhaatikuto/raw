@@ -7,6 +7,7 @@ import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
@@ -83,8 +84,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private TextureView preview;
     private FrameLayout frame;
     private Chronometer timer;
-    private static final String[] MODES = {"VIDEO", "PHOTO", "PANO", "SCAN"};
-    private static final int VIDEO = 0, PHOTO = 1, PANO = 2, SCAN = 3;
+    private static final String[] MODES = {"VIDEO", "PHOTO", "DETAIL", "PANO", "SCAN"};
+    private static final int VIDEO = 0, PHOTO = 1, DETAIL = 2, PANO = 3, SCAN = 4;
     private final TextView[] modeTabs = new TextView[MODES.length];
     private final Style style = new Style();
     private int uiMode = PHOTO;
@@ -92,13 +93,17 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private LinearLayout lensRow, sheet;
     private Style.Shutter shutter;
     private Style.Icon flashIcon;
-    private ImageView ambient;
     private volatile boolean heifOk, noHighRes, locked;
     // Manual controls: 0 means automatic, 1..100 is the slider position.
     private volatile int proIso, proShutter, proFocus;
     private volatile int autoIso = 100;
     private volatile long autoExposure = 20_000_000L;
     private LinearLayout proPanel;
+    private static final int FRAMES = 6;
+    private volatile boolean detail, merging;
+    private final List<byte[]> burst = new ArrayList<>();  // camera thread only
+    private final java.util.concurrent.ExecutorService merger =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
 
     // Settings chosen on screen, read by the camera thread
     private volatile int lensIndex = 0, flash = FLASH_OFF, deviceDegrees = 0;
@@ -160,11 +165,6 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0xff000000);
-        ambient = new ImageView(this);
-        ambient.setScaleType(ImageView.ScaleType.FIT_XY);
-        ambient.setColorFilter(0xa6000000, android.graphics.PorterDuff.Mode.SRC_ATOP);
-        root.addView(ambient, new FrameLayout.LayoutParams(-1, -1));
-
         FrameLayout content = new FrameLayout(this);
         root.addView(content, new FrameLayout.LayoutParams(-1, -1));
 
@@ -249,7 +249,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private void buildTopBar(FrameLayout content) {
         flashIcon = new Style.Icon(this, Style.FLASH);
         flashIcon.setContentDescription("Flash");
-        style.frost(flashIcon, dp(22), false);
+        style.panel(flashIcon, dp(22), false);
         flashIcon.setOnClickListener(v -> {
             press(v);
             flash = (flash + 1) % 4;
@@ -263,7 +263,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
         Style.Icon more = new Style.Icon(this, Style.MORE);
         more.setContentDescription("More controls");
-        style.frost(more, dp(22), false);
+        style.panel(more, dp(22), false);
         more.setOnClickListener(v -> { press(v); showSheet(sheet.getVisibility() != View.VISIBLE); });
         FrameLayout.LayoutParams right = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.END);
         right.setMargins(0, dp(10), dp(18), 0);
@@ -280,7 +280,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         info = text("Starting camera", 12, 0xffffffff);
         info.setPadding(dp(14), dp(7), dp(14), dp(7));
         info.setGravity(Gravity.CENTER);
-        style.frost(info, dp(16), false);
+        style.panel(info, dp(16), false);
         FrameLayout.LayoutParams note = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         note.setMargins(dp(16), dp(74), dp(16), 0);
         content.addView(info, note);
@@ -312,7 +312,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         thumbnail = new ImageView(this);
         thumbnail.setContentDescription("Last shot");
         thumbnail.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        style.frost(thumbnail, dp(27), false);
+        style.panel(thumbnail, dp(27), false);
         thumbnail.setClipToOutline(true);
         thumbnail.setOnClickListener(v -> openLast());
         thumbnail.setOutlineProvider(new android.view.ViewOutlineProvider() {
@@ -324,7 +324,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
         Style.Icon flip = new Style.Icon(this, Style.FLIP);
         flip.setContentDescription("Switch camera");
-        style.frost(flip, dp(27), false);
+        style.panel(flip, dp(27), false);
         flip.setOnClickListener(v -> {
             v.animate().rotationBy(180).setDuration(350).start();
             flipCamera();
@@ -351,7 +351,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         sheet = column();
         sheet.setPadding(dp(8), dp(12), dp(8), dp(12));
         sheet.setClickable(true);
-        style.frost(sheet, dp(30), false);
+        style.panel(sheet, dp(30), false);
         sheet.setVisibility(View.GONE);
         FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         p.setMargins(dp(12), 0, dp(12), dp(166));
@@ -362,7 +362,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         proPanel = column();
         proPanel.setPadding(dp(14), dp(10), dp(14), dp(10));
         proPanel.setClickable(true);
-        style.frost(proPanel, dp(24), false);
+        style.panel(proPanel, dp(24), false);
         proPanel.setVisibility(View.GONE);
         slider("ISO", () -> proIso, v -> proIso = v);
         slider("Shutter", () -> proShutter, v -> proShutter = v);
@@ -477,11 +477,6 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     }
 
     private void fillSheet() {
-        for (int i = 0; i < sheet.getChildCount(); i++) {
-            if (!(sheet.getChildAt(i) instanceof LinearLayout)) continue;
-            LinearLayout line = (LinearLayout) sheet.getChildAt(i);
-            for (int j = 0; j < line.getChildCount(); j++) style.forget(line.getChildAt(j));
-        }
         sheet.removeAllViews();
 
         LinearLayout capture = group("CAPTURE");
@@ -541,7 +536,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private void tile(LinearLayout line, String label, boolean selected, Runnable action) {
         TextView t = text(label, 12, selected ? 0xff000000 : 0xffffffff);
         t.setGravity(Gravity.CENTER);
-        style.frost(t, dp(22), selected);
+        style.panel(t, dp(22), selected);
         t.setOnClickListener(v -> {
             action.run();
             fillSheet();
@@ -553,7 +548,6 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     /** Zoom pills, or the text reader button in scan mode. */
     private void buildLensRow() {
-        for (int i = 0; i < lensRow.getChildCount(); i++) style.forget(lensRow.getChildAt(i));
         lensRow.removeAllViews();
         if (uiMode == SCAN) {
             pill("Read text", false, () -> extras.readText(preview.getBitmap()));
@@ -574,7 +568,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         t.setGravity(Gravity.CENTER);
         t.setMinWidth(dp(44));
         t.setPadding(dp(12), 0, dp(12), 0);
-        style.frost(t, dp(20), selected);
+        style.panel(t, dp(20), selected);
         t.setOnClickListener(v -> { press(v); action.run(); });
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, dp(40));
         p.setMargins(dp(5), 0, dp(5), 0);
@@ -617,26 +611,15 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         preview.animate().cancel();
         preview.setAlpha(0.2f);
         preview.animate().alpha(1f).setDuration(350).start();
-        if (video != videoMode) {
+        if (video != videoMode || detail != (next == DETAIL)) {
             videoMode = video;
+            detail = next == DETAIL;
             reconfigure();
         }
+        if (detail) say("Merges 6 frames. Hold still for a second.");
         if (next == PANO) say("Press the shutter, then turn slowly to the right");
         if (next == SCAN) say("Point at a code and press the shutter");
     }
-
-    private final Runnable backdropStep = new Runnable() {
-        @Override
-        public void run() {
-            if (preview.isAvailable() && preview.getWidth() > 0) {
-                Bitmap tiny = preview.getBitmap(18, 24);
-                Bitmap soft = Bitmap.createScaledBitmap(tiny, 72, 96, true);
-                ambient.setImageBitmap(soft);
-                style.update(soft, preview);
-            }
-            ui.postDelayed(this, 150);
-        }
-    };
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
@@ -936,7 +919,6 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         thread.start();
         handler = new Handler(thread.getLooper());
         orientationListener.enable();
-        ui.post(backdropStep);
 
         if (hasPermission(Manifest.permission.CAMERA)) {
             findLenses();
@@ -954,7 +936,6 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     @Override
     protected void onPause() {
         orientationListener.disable();
-        ui.removeCallbacks(backdropStep);
         stopPanorama(false);
         cancelTimer();
         handler.post(this::close);
@@ -1036,7 +1017,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 shape = videoSize;
                 note = "Video " + videoSize.getWidth() + "x" + videoSize.getHeight();
             } else {
-                boolean heif = format == HEIF && map.getOutputSizes(ImageFormat.HEIC) != null;
+                boolean heif = !detail && format == HEIF && map.getOutputSizes(ImageFormat.HEIC) != null;
                 int type = heif ? ImageFormat.HEIC : ImageFormat.JPEG;
                 stillExtension = heif ? ".heic" : ".jpg";
                 stillMime = heif ? "image/heic" : "image/jpeg";
@@ -1048,12 +1029,12 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 shape = jpeg;
 
                 Size raw = null;
-                if (!maxRes && format >= JPEG_RAW && has(chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),
+                if (!maxRes && !detail && format >= JPEG_RAW && has(chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),
                         CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)) {
                     raw = largest(map.getOutputSizes(ImageFormat.RAW_SENSOR));
                 }
-                if (format != RAW_ONLY || raw == null) {
-                    jpegReader = ImageReader.newInstance(jpeg.getWidth(), jpeg.getHeight(), type, 2);
+                if (detail || format != RAW_ONLY || raw == null) {
+                    jpegReader = ImageReader.newInstance(jpeg.getWidth(), jpeg.getHeight(), type, detail ? FRAMES + 1 : 2);
                     jpegReader.setOnImageAvailableListener(r -> onImage(r, false), handler);
                     OutputConfiguration still = new OutputConfiguration(jpegReader.getSurface());
                     if (maxPixelMode)
@@ -1070,7 +1051,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 note = megapixels(shown) + " " + shown.getWidth() + "x" + shown.getHeight() + " "
                         + (jpegReader == null ? "RAW" : (heif ? "HEIF" : "JPEG") + (raw != null ? " + RAW" : ""))
                         + maxNote;
-                if (format >= JPEG_RAW && raw == null) note += " (RAW unavailable here)";
+                if (!detail && format >= JPEG_RAW && raw == null) note += " (RAW unavailable here)";
                 if (format == HEIF && !heif) note += " (HEIF unavailable here)";
             }
 
@@ -1284,6 +1265,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             else startRecording();
             return;
         }
+        if (merging) { show("Still processing the last photo"); return; }
         if (stage != IDLE || (jpegReader == null && rawReader == null)) return;
         final int mine = ++shot;
         stage = FOCUS;
@@ -1389,9 +1371,28 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                     CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY);
             int[] quality = {100, 95, 90};
             b.set(CaptureRequest.JPEG_QUALITY, (byte) quality[extras.get("quality")]);
-            b.set(CaptureRequest.JPEG_ORIENTATION, rotation());
+            b.set(CaptureRequest.JPEG_ORIENTATION, detail ? 0 : rotation());
+            if (detail) {
+                // Same exposure and colour for every frame.
+                b.set(CaptureRequest.CONTROL_AE_LOCK, true);
+                b.set(CaptureRequest.CONTROL_AWB_LOCK, true);
+                b.set(CaptureRequest.JPEG_QUALITY, (byte) 100);
+            }
+            useMakerMerge(b);
 
             final int mine = shot;
+            if (detail) {
+                burst.clear();
+                List<CaptureRequest> requests = new ArrayList<>();
+                for (int i = 0; i < FRAMES; i++) requests.add(b.build());
+                session.captureBurst(requests, new CameraCaptureSession.CaptureCallback() {
+                    @Override
+                    public void onCaptureFailed(CameraCaptureSession s, CaptureRequest q, CaptureFailure f) {
+                        if (mine == shot && stage == CAPTURE) finishShot("A frame failed, try again.");
+                    }
+                }, handler);
+                return;
+            }
             session.capture(b.build(), new CameraCaptureSession.CaptureCallback() {
                 @Override
                 public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest q, TotalCaptureResult r) {
@@ -1418,9 +1419,81 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         }
         if (image == null) return;
         if (stage != CAPTURE) { image.close(); return; }
+        if (detail && !videoMode) {
+            ByteBuffer buffer = image.getPlanes()[0].getBuffer();
+            byte[] bytes = new byte[buffer.remaining()];
+            buffer.get(bytes);
+            image.close();
+            burst.add(bytes);
+            if (burst.size() == FRAMES) mergeBurst();
+            return;
+        }
         if (isRaw) rawImage = image;
         else jpegImage = image;
         saveWhenComplete();
+    }
+
+    private void mergeBurst() {
+        final List<byte[]> frames = new ArrayList<>(burst);
+        burst.clear();
+        final int turn = rotation();
+        merging = true;
+        finishShot("Processing, you can keep the app open");
+        merger.execute(() -> {
+            try {
+                Merge merge = null;
+                int width = 0, height = 0;
+                int[] pixels = null;
+                for (byte[] bytes : frames) {
+                    Bitmap one = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                    if (merge == null) {
+                        width = one.getWidth();
+                        height = one.getHeight();
+                        int[] first = new int[width * height];
+                        one.getPixels(first, 0, width, 0, 0, width, height);
+                        merge = new Merge(width, height, first);
+                        pixels = new int[width * height];
+                    } else {
+                        one.getPixels(pixels, 0, width, 0, 0, width, height);
+                        merge.add(pixels);
+                    }
+                    one.recycle();
+                }
+                pixels = null;
+                Bitmap full = Bitmap.createBitmap(merge.finish(0.6f), width, height, Bitmap.Config.ARGB_8888);
+                merge = null;
+                if (turn != 0) {
+                    android.graphics.Matrix matrix = new android.graphics.Matrix();
+                    matrix.postRotate(turn);
+                    full = Bitmap.createBitmap(full, 0, 0, width, height, matrix, true);
+                }
+                Uri uri = extras.saveBitmap(full, "DETAIL");
+                full.recycle();
+                showThumbnail(uri);
+                show("Detail photo saved");
+                extras.applyLook(uri);
+            } catch (IOException | RuntimeException | OutOfMemoryError e) {
+                show("Detail processing failed: " + e);
+            } finally {
+                merging = false;
+            }
+        });
+    }
+
+    /** MediaTek's own multi-frame switch, only if this phone lists it for apps. */
+    private void useMakerMerge(CaptureRequest.Builder b) {
+        if (extras.get("maker") != 1) return;
+        for (CaptureRequest.Key<?> key : controls.getAvailableCaptureRequestKeys()) {
+            if (!key.getName().equals("com.mediatek.mfnrfeature.mfbmode")) continue;
+            try {
+                b.set(new CaptureRequest.Key<>(key.getName(), int[].class), new int[]{1});
+                Report.note("Maker multi-frame requested");
+            } catch (RuntimeException e) {
+                Report.note("Maker multi-frame refused: " + e);
+            }
+            return;
+        }
+        Report.note("Maker multi-frame not offered to apps");
     }
 
     private int rotation() {
@@ -1662,6 +1735,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         if (recorder != null || videoUri != null) stopRecording(false);
         generation++;
         stage = IDLE;
+        burst.clear();
         releaseImages();
         if (session != null) session.close();
         if (camera != null) camera.close();
