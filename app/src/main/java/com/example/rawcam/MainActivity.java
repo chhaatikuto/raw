@@ -46,9 +46,7 @@ import android.view.View;
 import android.view.WindowInsets;
 import android.widget.Chronometer;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
-import android.widget.SeekBar;
 import android.widget.TextView;
 
 import java.io.IOException;
@@ -84,11 +82,23 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     // Screen
     private TextureView preview;
     private FrameLayout frame;
-    private TextView info, flashChip, maxChip, macroChip, photoTab, videoTab;
-    private LinearLayout lensRow;
-    private SeekBar zoomBar;
-    private View shutter;
     private Chronometer timer;
+    private static final String[] MODES = {"VIDEO", "PHOTO", "PANO", "SCAN"};
+    private static final int VIDEO = 0, PHOTO = 1, PANO = 2, SCAN = 3;
+    private final TextView[] modeTabs = new TextView[MODES.length];
+    private final Style style = new Style();
+    private int uiMode = PHOTO;
+    private TextView info, countdown;
+    private LinearLayout lensRow, sheet;
+    private Style.Shutter shutter;
+    private Style.Icon flashIcon;
+    private ImageView ambient;
+    private volatile boolean heifOk, noHighRes, locked;
+    // Manual controls: 0 means automatic, 1..100 is the slider position.
+    private volatile int proIso, proShutter, proFocus;
+    private volatile int autoIso = 100;
+    private volatile long autoExposure = 20_000_000L;
+    private LinearLayout proPanel;
 
     // Settings chosen on screen, read by the camera thread
     private volatile int lensIndex = 0, flash = FLASH_OFF, deviceDegrees = 0;
@@ -102,7 +112,6 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private Handler handler;
     private boolean askedPermission;
 
-    private TextView formatChip, timerChip, gridChip, evChip, countdown;
     private ImageView thumbnail;
     private View blink, grid, focusRing;
     private volatile int format = JPEG_RAW, ev = 0;
@@ -117,7 +126,6 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private Extras extras;
     private boolean showGrid;
     private Panorama panorama;
-    private TextView panoChip;
     private volatile float tilt;
 
     // Camera thread only
@@ -148,108 +156,49 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         Report.catchCrashes(this);
         manager = (CameraManager) getSystemService(CAMERA_SERVICE);
         extras = new Extras(this);
+        format = getPreferences(MODE_PRIVATE).getInt("format", JPEG_RAW);
 
-        LinearLayout root = column();
+        FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0xff000000);
+        ambient = new ImageView(this);
+        ambient.setScaleType(ImageView.ScaleType.FIT_XY);
+        ambient.setColorFilter(0xa6000000, android.graphics.PorterDuff.Mode.SRC_ATOP);
+        root.addView(ambient, new FrameLayout.LayoutParams(-1, -1));
 
-        LinearLayout top = row();
-        flashChip = chip(FLASH_NAMES[flash]);
-        maxChip = chip("MAX MP");
-        macroChip = chip("Macro");
-        flashChip.setOnClickListener(v -> {
-            flash = (flash + 1) % 4;
-            flashChip.setText(FLASH_NAMES[flash]);
-            mark(flashChip, flash != FLASH_OFF);
-            refreshPreview();
-        });
-        maxChip.setOnClickListener(v -> {
-            maxRes = !maxRes;
-            mark(maxChip, maxRes);
-            reconfigure();
-        });
-        macroChip.setOnClickListener(v -> {
-            macro = !macro;
-            mark(macroChip, macro);
-            refreshPreview();
-        });
-        SharedPreferences prefs = getPreferences(MODE_PRIVATE);
-        format = prefs.getInt("format", JPEG_RAW);
-        formatChip = chip(FORMATS[format]);
-        formatChip.setOnClickListener(v -> {
-            format = (format + 1) % FORMATS.length;
-            formatChip.setText(FORMATS[format]);
-            prefs.edit().putInt("format", format).apply();
-            reconfigure();
-        });
-        timerChip = chip("Timer off");
-        timerChip.setOnClickListener(v -> {
-            timerIndex = (timerIndex + 1) % TIMERS.length;
-            timerChip.setText(timerIndex == 0 ? "Timer off" : "Timer " + TIMERS[timerIndex] + "s");
-            mark(timerChip, timerIndex != 0);
-        });
-        gridChip = chip("Grid");
-        gridChip.setOnClickListener(v -> {
-            showGrid = !showGrid;
-            grid.invalidate();
-            mark(gridChip, showGrid);
-        });
-        evChip = chip("EV 0");
-        evChip.setOnClickListener(v -> {
-            ev = ev >= 2 ? -2 : ev + 1;
-            evChip.setText("EV " + (ev > 0 ? "+" + ev : ev));
-            mark(evChip, ev != 0);
-            refreshPreview();
-        });
-        TextView codeChip = chip("Scan QR/Bar");
-        codeChip.setOnClickListener(v -> extras.scanCode(preview.getBitmap()));
-        TextView textChip = chip("Read text");
-        textChip.setOnClickListener(v -> extras.readText(preview.getBitmap()));
-        panoChip = chip("Panorama");
-        panoChip.setOnClickListener(v -> {
-            if (panorama == null) startPanorama();
-            else stopPanorama(true);
-        });
-        TextView settingsChip = chip("Settings");
-        settingsChip.setOnClickListener(v -> extras.showSettings(() -> {
-            grid.invalidate();
-            reconfigure();
-        }));
-        TextView reportChip = chip("Phone report");
-        reportChip.setOnClickListener(v -> {
-            info.setText("Making report");
-            Report.saveAndShare(this);
-        });
-        top.addView(settingsChip);
-        top.addView(reportChip);
-        top.addView(codeChip);
-        top.addView(textChip);
-        top.addView(panoChip);
-        top.addView(formatChip);
-        top.addView(timerChip);
-        top.addView(gridChip);
-        top.addView(evChip);
-        top.addView(flashChip);
-        top.addView(maxChip);
-        top.addView(macroChip);
-        HorizontalScrollView topScroll = new HorizontalScrollView(this);
-        topScroll.setHorizontalScrollBarEnabled(false);
-        topScroll.addView(top);
-        root.addView(topScroll);
+        FrameLayout content = new FrameLayout(this);
+        root.addView(content, new FrameLayout.LayoutParams(-1, -1));
 
-        info = text("Starting camera", 12, 0xffbbbbbb);
-        info.setGravity(Gravity.CENTER);
-        info.setPadding(dp(12), dp(2), dp(12), dp(6));
-        root.addView(info);
+        buildViewfinder(content);
+        buildTopBar(content);
+        buildBottom(content);
+        buildSheet(content);
+        buildProPanel(content);
 
+        content.setOnApplyWindowInsetsListener((View v, WindowInsets in) -> {
+            v.setPadding(in.getSystemWindowInsetLeft(), in.getSystemWindowInsetTop(),
+                    in.getSystemWindowInsetRight(), in.getSystemWindowInsetBottom());
+            return in;
+        });
+        setContentView(root);
+        sound.load(MediaActionSound.SHUTTER_CLICK);
+
+        orientationListener = new OrientationEventListener(this) {
+            @Override
+            public void onOrientationChanged(int angle) {
+                if (angle == ORIENTATION_UNKNOWN) return;
+                deviceDegrees = ((angle + 45) / 90 * 90) % 360;
+                tilt = angle - (angle + 45) / 90 * 90;
+                if (extras.get("level") == 1) grid.invalidate();
+            }
+        };
+    }
+
+    private void buildViewfinder(FrameLayout content) {
         frame = new FrameLayout(this);
         preview = new TextureView(this);
         preview.setSurfaceTextureListener(this);
         frame.addView(preview, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
-        timer = new Chronometer(this);
-        timer.setTextColor(0xffff453a);
-        timer.setTextSize(18);
-        timer.setVisibility(View.GONE);
-        frame.addView(timer, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+
         grid = new View(this) {
             private final Paint paint = new Paint();
             @Override
@@ -260,7 +209,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 float w = preview.getWidth(), h = preview.getHeight();
                 if (extras.get("level") == 1) {
                     float cx = left + w / 2, cy = top + h / 2;
-                    paint.setColor(Math.abs(tilt) < 1.5f ? YELLOW : 0xccffffff);
+                    paint.setColor(Math.abs(tilt) < 1.5f ? Style.ACCENT : 0xccffffff);
                     canvas.save();
                     canvas.rotate(-tilt, cx, cy);
                     canvas.drawLine(cx - w / 5, cy, cx + w / 5, cy, paint);
@@ -278,8 +227,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
         focusRing = new View(this);
         GradientDrawable ring = new GradientDrawable();
-        ring.setShape(GradientDrawable.OVAL);
-        ring.setStroke(dp(2), YELLOW);
+        ring.setStroke(dp(1), Style.ACCENT);
+        ring.setCornerRadius(dp(10));
         focusRing.setBackground(ring);
         focusRing.setAlpha(0f);
         frame.addView(focusRing, new FrameLayout.LayoutParams(dp(72), dp(72)));
@@ -291,96 +240,427 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         blink.setAlpha(0f);
         frame.addView(blink, new FrameLayout.LayoutParams(-1, -1));
         addGestures();
-        root.addView(frame, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        zoomBar = new SeekBar(this);
-        zoomBar.setMax(100);
-        zoomBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                if (!fromUser || handler == null) return;
-                handler.post(() -> {
-                    if (controls == null) return;
-                    Range<Float> r = controls.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
-                    if (r == null) return;
-                    float low = Math.max(r.getLower(), 0.5f), high = Math.min(r.getUpper(), 10f);
-                    zoom = low + (high - low) * progress / 100f;
-                    applyPreview();
-                    show(String.format(Locale.US, "Zoom %.1fx", zoom));
-                });
-            }
-            public void onStartTrackingTouch(SeekBar bar) { }
-            public void onStopTrackingTouch(SeekBar bar) { }
+        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-1, -1);
+        p.setMargins(0, dp(64), 0, dp(158));
+        content.addView(frame, p);
+    }
+
+    private void buildTopBar(FrameLayout content) {
+        flashIcon = new Style.Icon(this, Style.FLASH);
+        flashIcon.setContentDescription("Flash");
+        style.frost(flashIcon, dp(22), false);
+        flashIcon.setOnClickListener(v -> {
+            press(v);
+            flash = (flash + 1) % 4;
+            flashIcon.set(flash != FLASH_OFF, flash == FLASH_AUTO ? "A" : flash == FLASH_TORCH ? "T" : "");
+            say(FLASH_NAMES[flash]);
+            refreshPreview();
         });
-        root.addView(zoomBar);
+        FrameLayout.LayoutParams left = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.START);
+        left.setMargins(dp(18), dp(10), 0, 0);
+        content.addView(flashIcon, left);
 
-        HorizontalScrollView scroll = new HorizontalScrollView(this);
-        scroll.setHorizontalScrollBarEnabled(false);
-        scroll.setFillViewport(true);
+        Style.Icon more = new Style.Icon(this, Style.MORE);
+        more.setContentDescription("More controls");
+        style.frost(more, dp(22), false);
+        more.setOnClickListener(v -> { press(v); showSheet(sheet.getVisibility() != View.VISIBLE); });
+        FrameLayout.LayoutParams right = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.END);
+        right.setMargins(0, dp(10), dp(18), 0);
+        content.addView(more, right);
+
+        timer = new Chronometer(this);
+        timer.setTextColor(0xffff453a);
+        timer.setTextSize(17);
+        timer.setVisibility(View.GONE);
+        FrameLayout.LayoutParams mid = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        mid.topMargin = dp(20);
+        content.addView(timer, mid);
+
+        info = text("Starting camera", 12, 0xffffffff);
+        info.setPadding(dp(14), dp(7), dp(14), dp(7));
+        info.setGravity(Gravity.CENTER);
+        style.frost(info, dp(16), false);
+        FrameLayout.LayoutParams note = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        note.setMargins(dp(16), dp(74), dp(16), 0);
+        content.addView(info, note);
+    }
+
+    private void buildBottom(FrameLayout content) {
+        LinearLayout bottom = column();
+
         lensRow = row();
-        scroll.addView(lensRow);
-        root.addView(scroll);
+        bottom.addView(lensRow);
 
         LinearLayout modes = row();
-        photoTab = chip("PHOTO");
-        videoTab = chip("VIDEO");
-        photoTab.setOnClickListener(v -> setMode(false));
-        videoTab.setOnClickListener(v -> setMode(true));
-        mark(photoTab, true);
-        modes.addView(photoTab);
-        modes.addView(videoTab);
-        root.addView(modes);
+        for (int i = 0; i < MODES.length; i++) {
+            final int index = i;
+            TextView t = text(MODES[i], 13, 0xffffffff);
+            t.setGravity(Gravity.CENTER);
+            t.setLetterSpacing(0.08f);
+            t.setPadding(0, dp(6), 0, dp(6));
+            t.setOnClickListener(v -> selectMode(index));
+            modeTabs[i] = t;
+            modes.addView(t, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        bottom.addView(modes);
 
-        shutter = new View(this);
+        shutter = new Style.Shutter(this);
         shutter.setContentDescription("Shutter");
         shutter.setOnClickListener(v -> pressShutter());
-        styleShutter(false);
 
         thumbnail = new ImageView(this);
         thumbnail.setContentDescription("Last shot");
         thumbnail.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        GradientDrawable empty = new GradientDrawable();
-        empty.setColor(0xff262626);
-        empty.setCornerRadius(dp(10));
-        thumbnail.setBackground(empty);
+        style.frost(thumbnail, dp(27), false);
         thumbnail.setClipToOutline(true);
         thumbnail.setOnClickListener(v -> openLast());
+        thumbnail.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, android.graphics.Outline outline) {
+                outline.setOval(0, 0, view.getWidth(), view.getHeight());
+            }
+        });
 
-        TextView flip = chip("Flip");
+        Style.Icon flip = new Style.Icon(this, Style.FLIP);
+        flip.setContentDescription("Switch camera");
+        style.frost(flip, dp(27), false);
         flip.setOnClickListener(v -> {
-            v.animate().rotationBy(360).setDuration(350).start();
+            v.animate().rotationBy(180).setDuration(350).start();
             flipCamera();
         });
 
-        FrameLayout bottom = new FrameLayout(this);
+        FrameLayout actions = new FrameLayout(this);
         FrameLayout.LayoutParams left = new FrameLayout.LayoutParams(dp(54), dp(54),
                 Gravity.CENTER_VERTICAL | Gravity.START);
-        left.setMarginStart(dp(28));
-        bottom.addView(thumbnail, left);
-        bottom.addView(shutter, new FrameLayout.LayoutParams(dp(76), dp(76), Gravity.CENTER));
-        FrameLayout.LayoutParams right = new FrameLayout.LayoutParams(-2, -2,
+        left.setMarginStart(dp(32));
+        actions.addView(thumbnail, left);
+        actions.addView(shutter, new FrameLayout.LayoutParams(dp(78), dp(78), Gravity.CENTER));
+        FrameLayout.LayoutParams right = new FrameLayout.LayoutParams(dp(54), dp(54),
                 Gravity.CENTER_VERTICAL | Gravity.END);
-        right.setMarginEnd(dp(28));
-        bottom.addView(flip, right);
-        bottom.setPadding(0, dp(8), 0, dp(16));
-        root.addView(bottom);
+        right.setMarginEnd(dp(32));
+        actions.addView(flip, right);
+        bottom.addView(actions);
+        bottom.setPadding(0, 0, 0, dp(12));
 
-        sound.load(MediaActionSound.SHUTTER_CLICK);
-        root.setOnApplyWindowInsetsListener((View v, WindowInsets in) -> {
-            v.setPadding(in.getSystemWindowInsetLeft(), in.getSystemWindowInsetTop(),
-                    in.getSystemWindowInsetRight(), in.getSystemWindowInsetBottom());
-            return in;
-        });
-        setContentView(root);
+        content.addView(bottom, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+        markModes();
+    }
 
-        orientationListener = new OrientationEventListener(this) {
+    private void buildSheet(FrameLayout content) {
+        sheet = column();
+        sheet.setPadding(dp(8), dp(12), dp(8), dp(12));
+        sheet.setClickable(true);
+        style.frost(sheet, dp(30), false);
+        sheet.setVisibility(View.GONE);
+        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        p.setMargins(dp(12), 0, dp(12), dp(166));
+        content.addView(sheet, p);
+    }
+
+    private void buildProPanel(FrameLayout content) {
+        proPanel = column();
+        proPanel.setPadding(dp(14), dp(10), dp(14), dp(10));
+        proPanel.setClickable(true);
+        style.frost(proPanel, dp(24), false);
+        proPanel.setVisibility(View.GONE);
+        slider("ISO", () -> proIso, v -> proIso = v);
+        slider("Shutter", () -> proShutter, v -> proShutter = v);
+        slider("Focus", () -> proFocus, v -> proFocus = v);
+        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        p.setMargins(dp(12), 0, dp(12), dp(214));
+        content.addView(proPanel, p);
+    }
+
+    private void slider(String name, java.util.function.IntSupplier get, java.util.function.IntConsumer set) {
+        TextView label = text(name + ": Auto", 12, 0xffffffff);
+        android.widget.SeekBar bar = new android.widget.SeekBar(this);
+        bar.setMax(100);
+        bar.setProgress(get.getAsInt());
+        bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
             @Override
-            public void onOrientationChanged(int angle) {
-                if (angle == ORIENTATION_UNKNOWN) return;
-                deviceDegrees = ((angle + 45) / 90 * 90) % 360;
-                tilt = angle - (angle + 45) / 90 * 90;
-                if (grid != null && extras.get("level") == 1) grid.invalidate();
+            public void onProgressChanged(android.widget.SeekBar b, int progress, boolean fromUser) {
+                set.accept(progress);
+                label.setText(name + ": " + describe(name, progress));
+                if (handler != null) handler.post(MainActivity.this::applyPreview);
             }
-        };
+            @Override public void onStartTrackingTouch(android.widget.SeekBar b) { }
+            @Override public void onStopTrackingTouch(android.widget.SeekBar b) { }
+        });
+        proPanel.addView(label);
+        proPanel.addView(bar);
+    }
+
+    private String describe(String name, int position) {
+        CameraCharacteristics c = controls;
+        if (position == 0 || c == null) return "Auto";
+        if (name.equals("ISO")) return String.valueOf(isoAt(c, position));
+        if (name.equals("Shutter")) {
+            double seconds = exposureAt(c, position) / 1e9;
+            return seconds >= 0.5 ? String.format(Locale.US, "%.1f s", seconds)
+                    : "1/" + Math.round(1 / seconds) + " s";
+        }
+        return position < 5 ? "Far" : position > 95 ? "Closest" : position + "% near";
+    }
+
+    /** Slider position to a value, with even steps in stops. */
+    private static double between(double low, double high, int position) {
+        return low * Math.pow(high / low, (position - 1) / 99.0);
+    }
+
+    private int isoAt(CameraCharacteristics c, int position) {
+        Range<Integer> r = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+        return r == null ? autoIso : (int) Math.round(between(r.getLower(), r.getUpper(), position));
+    }
+
+    private long exposureAt(CameraCharacteristics c, int position) {
+        Range<Long> r = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+        return r == null ? autoExposure : Math.round(between(r.getLower(), r.getUpper(), position));
+    }
+
+    private boolean manualExposure() {
+        return (proIso > 0 || proShutter > 0) && has(controls.get(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR);
+    }
+
+    /** Long exposures apply to the photo only, so the live picture stays smooth. */
+    private void applyManual(CaptureRequest.Builder b, boolean still) {
+        if (proFocus > 0 && closestFocus() > 0 && supportsAf(CameraMetadata.CONTROL_AF_MODE_OFF)) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF);
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, closestFocus() * (proFocus - 1) / 99f);
+        }
+        if (!manualExposure()) return;
+        long time = proShutter > 0 ? exposureAt(controls, proShutter) : autoExposure;
+        b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF);
+        b.set(CaptureRequest.SENSOR_SENSITIVITY, proIso > 0 ? isoAt(controls, proIso) : autoIso);
+        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, still ? time : Math.min(time, 100_000_000L));
+    }
+
+    /** Long press: focus there, then hold focus and exposure until the next tap. */
+    private void lockAt(float x, float y) {
+        focusAt(x, y);
+        ui.postDelayed(() -> {
+            if (handler == null) return;
+            handler.post(() -> {
+                if (session == null || request == null) return;
+                locked = true;
+                applyPreview();
+                if (closestFocus() > 0 && supportsAf(CameraMetadata.CONTROL_AF_MODE_AUTO)) {
+                    try {
+                        request.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+                        session.capture(request.build(), null, handler);
+                        request.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+                    } catch (CameraAccessException | RuntimeException e) {
+                        show("Lock failed: " + e.getMessage());
+                        return;
+                    }
+                }
+                show("Focus and exposure locked");
+            });
+        }, 900);
+    }
+
+    private void showSheet(boolean open) {
+        if (!open) {
+            if (sheet.getVisibility() != View.VISIBLE) return;
+            sheet.animate().translationY(dp(40)).alpha(0f).setDuration(160)
+                    .withEndAction(() -> sheet.setVisibility(View.GONE)).start();
+            return;
+        }
+        fillSheet();
+        sheet.setVisibility(View.VISIBLE);
+        sheet.setAlpha(0f);
+        sheet.setTranslationY(dp(60));
+        sheet.animate().translationY(0).alpha(1f).setDuration(260)
+                .setInterpolator(new android.view.animation.OvershootInterpolator(0.8f)).start();
+    }
+
+    private void fillSheet() {
+        for (int i = 0; i < sheet.getChildCount(); i++) {
+            if (!(sheet.getChildAt(i) instanceof LinearLayout)) continue;
+            LinearLayout line = (LinearLayout) sheet.getChildAt(i);
+            for (int j = 0; j < line.getChildCount(); j++) style.forget(line.getChildAt(j));
+        }
+        sheet.removeAllViews();
+
+        LinearLayout capture = group("CAPTURE");
+        tile(capture, "Format\n" + FORMATS[format], false, () -> {
+            format = (format + 1) % FORMATS.length;
+            if (format == HEIF && !heifOk) format++;
+            getPreferences(MODE_PRIVATE).edit().putInt("format", format).apply();
+            reconfigure();
+        });
+        tile(capture, "Timer\n" + (timerIndex == 0 ? "Off" : TIMERS[timerIndex] + "s"), timerIndex != 0,
+                () -> timerIndex = (timerIndex + 1) % TIMERS.length);
+        tile(capture, "Lens\n" + (lenses.isEmpty() ? "" : lenses.get(lensIndex).label), false, () -> {
+            if (!lenses.isEmpty()) selectLens((lensIndex + 1) % lenses.size());
+        });
+
+        LinearLayout light = group("EXPOSURE AND FOCUS");
+        tile(light, "Exposure\n" + (ev > 0 ? "+" + ev : ev), ev != 0, () -> {
+            ev = ev >= 2 ? -2 : ev + 1;
+            refreshPreview();
+        });
+        boolean manual = proIso > 0 || proShutter > 0 || proFocus > 0;
+        tile(light, "Pro\nmanual", manual || proPanel.getVisibility() == View.VISIBLE, () -> {
+            proPanel.setVisibility(proPanel.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+            ui.post(() -> showSheet(false));
+        });
+        tile(light, "Macro", macro, () -> {
+            macro = !macro;
+            refreshPreview();
+        });
+
+        LinearLayout tools = group("TOOLS");
+        tile(tools, "Grid", showGrid, () -> {
+            showGrid = !showGrid;
+            grid.invalidate();
+        });
+        tile(tools, "Read\ntext", false, () -> extras.readText(preview.getBitmap()));
+        tile(tools, "Settings", false, () -> extras.showSettings(() -> {
+            grid.invalidate();
+            reconfigure();
+        }));
+        tile(tools, "Phone\nreport", false, () -> {
+            say("Making report");
+            Report.saveAndShare(this);
+        });
+    }
+
+    private LinearLayout group(String title) {
+        TextView heading = text(title, 11, 0xb3ffffff);
+        heading.setLetterSpacing(0.1f);
+        heading.setPadding(dp(12), dp(4), 0, 0);
+        sheet.addView(heading);
+        LinearLayout line = row();
+        sheet.addView(line);
+        return line;
+    }
+
+    private void tile(LinearLayout line, String label, boolean selected, Runnable action) {
+        TextView t = text(label, 12, selected ? 0xff000000 : 0xffffffff);
+        t.setGravity(Gravity.CENTER);
+        style.frost(t, dp(22), selected);
+        t.setOnClickListener(v -> {
+            action.run();
+            fillSheet();
+        });
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(62), 1);
+        p.setMargins(dp(4), 0, dp(4), 0);
+        line.addView(t, p);
+    }
+
+    /** Zoom pills, or the text reader button in scan mode. */
+    private void buildLensRow() {
+        for (int i = 0; i < lensRow.getChildCount(); i++) style.forget(lensRow.getChildAt(i));
+        lensRow.removeAllViews();
+        if (uiMode == SCAN) {
+            pill("Read text", false, () -> extras.readText(preview.getBitmap()));
+            return;
+        }
+        for (float value : new float[]{1f, 2f, 5f}) {
+            boolean selected = Math.abs(zoom - value) < 0.05f;
+            pill((int) value + "x", selected, () -> {
+                zoom = downZoom = value;
+                buildLensRow();
+                if (handler != null) handler.post(this::applyPreview);
+            });
+        }
+    }
+
+    private void pill(String label, boolean selected, Runnable action) {
+        TextView t = text(label, 13, selected ? 0xff000000 : 0xffffffff);
+        t.setGravity(Gravity.CENTER);
+        t.setMinWidth(dp(44));
+        t.setPadding(dp(12), 0, dp(12), 0);
+        style.frost(t, dp(20), selected);
+        t.setOnClickListener(v -> { press(v); action.run(); });
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, dp(40));
+        p.setMargins(dp(5), 0, dp(5), 0);
+        lensRow.addView(t, p);
+    }
+
+    private void press(View v) {
+        v.animate().scaleX(0.9f).scaleY(0.9f).setDuration(70).withEndAction(
+                () -> v.animate().scaleX(1f).scaleY(1f).setDuration(130).start()).start();
+    }
+
+    /** A message that fades away by itself. */
+    private void say(String value) {
+        info.animate().cancel();
+        info.setText(value);
+        info.setAlpha(1f);
+        info.animate().alpha(0f).setStartDelay(3000).setDuration(400).start();
+    }
+
+    private void markModes() {
+        for (int i = 0; i < modeTabs.length; i++) {
+            boolean on = i == uiMode;
+            modeTabs[i].setTextColor(on ? Style.ACCENT : 0xb3ffffff);
+            modeTabs[i].animate().scaleX(on ? 1.12f : 1f).scaleY(on ? 1.12f : 1f).setDuration(200).start();
+        }
+    }
+
+    private void selectMode(int next) {
+        next = Math.max(0, Math.min(MODES.length - 1, next));
+        if (next == uiMode) return;
+        stopPanorama(false);
+        cancelTimer();
+        showSheet(false);
+        proPanel.setVisibility(View.GONE);
+        uiMode = next;
+        markModes();
+        buildLensRow();
+        boolean video = next == VIDEO;
+        shutter.set(video, false);
+        preview.animate().cancel();
+        preview.setAlpha(0.2f);
+        preview.animate().alpha(1f).setDuration(350).start();
+        if (video != videoMode) {
+            videoMode = video;
+            reconfigure();
+        }
+        if (next == PANO) say("Press the shutter, then turn slowly to the right");
+        if (next == SCAN) say("Point at a code and press the shutter");
+    }
+
+    private final Runnable backdropStep = new Runnable() {
+        @Override
+        public void run() {
+            if (preview.isAvailable() && preview.getWidth() > 0) {
+                Bitmap tiny = preview.getBitmap(18, 24);
+                Bitmap soft = Bitmap.createScaledBitmap(tiny, 72, 96, true);
+                ambient.setImageBitmap(soft);
+                style.update(soft, preview);
+            }
+            ui.postDelayed(this, 150);
+        }
+    };
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private LinearLayout column() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        return l;
+    }
+
+    private LinearLayout row() {
+        LinearLayout l = new LinearLayout(this);
+        l.setGravity(Gravity.CENTER);
+        l.setPadding(dp(8), dp(4), dp(8), dp(4));
+        return l;
+    }
+
+    private TextView text(String value, int size, int color) {
+        TextView t = new TextView(this);
+        t.setText(value);
+        t.setTextSize(size);
+        t.setTextColor(color);
+        return t;
     }
 
     // ---------------------------------------------------------------- interaction
@@ -390,9 +670,9 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
             public boolean onScale(ScaleGestureDetector d) {
-                downZoom = Math.max(0.5f, Math.min(10f, downZoom * d.getScaleFactor()));
+                downZoom = Math.max(1f, Math.min(10f, downZoom * d.getScaleFactor()));
                 zoom = downZoom;
-                info.setText(String.format(Locale.US, "Zoom %.1fx", zoom));
+                say(String.format(Locale.US, "Zoom %.1fx", zoom));
                 if (handler != null) handler.post(MainActivity.this::applyPreview);
                 return true;
             }
@@ -401,12 +681,21 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             @Override public boolean onDown(MotionEvent e) { return true; }
             @Override
             public boolean onSingleTapUp(MotionEvent e) {
-                focusAt(e.getX(), e.getY());
+                if (sheet.getVisibility() == View.VISIBLE) showSheet(false);
+                else {
+                    locked = false;
+                    focusAt(e.getX(), e.getY());
+                }
                 return true;
             }
             @Override
+            public void onLongPress(MotionEvent e) {
+                locked = false;
+                lockAt(e.getX(), e.getY());
+            }
+            @Override
             public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
-                if (Math.abs(vx) > Math.abs(vy) * 1.5f) setMode(vx < 0);
+                if (Math.abs(vx) > Math.abs(vy) * 1.5f) selectMode(uiMode + (vx < 0 ? 1 : -1));
                 return true;
             }
         });
@@ -453,13 +742,12 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     private void startPanorama() {
         if (videoMode || !preview.isAvailable() || preview.getWidth() == 0) {
-            info.setText("Panorama works in photo mode.");
+            say("Panorama works in photo mode.");
             return;
         }
         cancelTimer();
         panorama = new Panorama(540, Math.round(540f * preview.getHeight() / preview.getWidth()));
-        mark(panoChip, true);
-        info.setText("Turn slowly to the right. Press the shutter to finish.");
+        say("Turn slowly to the right. Press the shutter to finish.");
         ui.post(panoramaStep);
     }
 
@@ -473,7 +761,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             frameNow.recycle();
             int state = panorama.add(pixels);
             if (state == Panorama.FULL) { stopPanorama(true); return; }
-            info.setText(state == Panorama.LOST ? "Slower. Go back a little."
+            say(state == Panorama.LOST ? "Slower. Go back a little."
                     : "Panorama width " + panorama.resultWidth() + " px. Shutter to finish.");
             ui.postDelayed(this, 100);
         }
@@ -484,9 +772,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         if (done == null) return;
         panorama = null;
         ui.removeCallbacks(panoramaStep);
-        mark(panoChip, false);
         if (!save || done.resultWidth() <= done.width) {
-            info.setText("Panorama cancelled");
+            say("Panorama cancelled");
             return;
         }
         try {
@@ -495,9 +782,9 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             Uri uri = extras.saveBitmap(picture, "PANO");
             picture.recycle();
             showThumbnail(uri);
-            info.setText("Panorama saved");
+            say("Panorama saved");
         } catch (IOException | RuntimeException | OutOfMemoryError e) {
-            info.setText("Panorama failed: " + e.getMessage());
+            say("Panorama failed: " + e.getMessage());
         }
     }
 
@@ -505,6 +792,9 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         shutter.animate().scaleX(0.85f).scaleY(0.85f).setDuration(70).withEndAction(
                 () -> shutter.animate().scaleX(1f).scaleY(1f).setDuration(120).start()).start();
         if (panorama != null) { stopPanorama(true); return; }
+        showSheet(false);
+        if (uiMode == PANO) { startPanorama(); return; }
+        if (uiMode == SCAN) { extras.scanCode(preview.getBitmap()); return; }
         if (secondsLeft > 0) { cancelTimer(); return; }
         if (videoMode || TIMERS[timerIndex] == 0) { fire(); return; }
         secondsLeft = TIMERS[timerIndex];
@@ -521,11 +811,13 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         countdown.setScaleX(1.4f);
         countdown.setScaleY(1.4f);
         countdown.animate().scaleX(1f).scaleY(1f).setDuration(300).start();
-        ui.postDelayed(() -> { secondsLeft--; tick(); }, 1000);
+        ui.postDelayed(countStep, 1000);
     }
 
+    private final Runnable countStep = () -> { secondsLeft--; tick(); };
+
     private void cancelTimer() {
-        ui.removeCallbacksAndMessages(null);
+        ui.removeCallbacks(countStep);
         secondsLeft = 0;
         countdown.setText("");
     }
@@ -545,10 +837,11 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private void selectLens(int index) {
         stopPanorama(false);
         cancelTimer();
+        noHighRes = false;
         lensIndex = index;
         zoom = downZoom = 1f;
         focusArea = null;
-        zoomBar.setProgress(0);
+        locked = false;
         buildLensRow();
         reconfigure();
     }
@@ -584,86 +877,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                     .setDataAndType(lastUri, getContentResolver().getType(lastUri))
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
         } catch (android.content.ActivityNotFoundException e) {
-            info.setText("No app can open this file. Find it in DCIM/RawCam.");
-        }
-    }
-
-    private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
-    }
-
-    private LinearLayout column() {
-        LinearLayout l = new LinearLayout(this);
-        l.setOrientation(LinearLayout.VERTICAL);
-        return l;
-    }
-
-    private LinearLayout row() {
-        LinearLayout l = new LinearLayout(this);
-        l.setGravity(Gravity.CENTER);
-        l.setPadding(dp(8), dp(4), dp(8), dp(4));
-        return l;
-    }
-
-    private TextView text(String value, int size, int color) {
-        TextView t = new TextView(this);
-        t.setText(value);
-        t.setTextSize(size);
-        t.setTextColor(color);
-        return t;
-    }
-
-    private TextView chip(String value) {
-        TextView t = text(value, 13, 0xffffffff);
-        t.setPadding(dp(14), dp(8), dp(14), dp(8));
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
-        p.setMargins(dp(4), 0, dp(4), 0);
-        t.setLayoutParams(p);
-        mark(t, false);
-        return t;
-    }
-
-    private void mark(TextView chip, boolean selected) {
-        GradientDrawable shape = new GradientDrawable();
-        shape.setColor(selected ? YELLOW : 0xff262626);
-        shape.setCornerRadius(dp(20));
-        chip.setBackground(shape);
-        chip.setTextColor(selected ? 0xff000000 : 0xffffffff);
-    }
-
-    private void styleShutter(boolean isRecording) {
-        GradientDrawable shape = new GradientDrawable();
-        shape.setShape(isRecording ? GradientDrawable.RECTANGLE : GradientDrawable.OVAL);
-        shape.setCornerRadius(dp(14));
-        shape.setColor(videoMode ? 0xffff453a : 0xffffffff);
-        shape.setStroke(dp(5), 0xff777777);
-        shutter.setBackground(shape);
-    }
-
-    private void setMode(boolean video) {
-        if (videoMode == video) return;
-        stopPanorama(false);
-        cancelTimer();
-        formatChip.setVisibility(video ? View.GONE : View.VISIBLE);
-        timerChip.setVisibility(video ? View.GONE : View.VISIBLE);
-        preview.setAlpha(0f);
-        preview.animate().alpha(1f).setStartDelay(150).setDuration(300).start();
-        videoMode = video;
-        mark(photoTab, !video);
-        mark(videoTab, video);
-        maxChip.setVisibility(video ? View.GONE : View.VISIBLE);
-        styleShutter(false);
-        reconfigure();
-    }
-
-    private void buildLensRow() {
-        lensRow.removeAllViews();
-        for (int i = 0; i < lenses.size(); i++) {
-            final int index = i;
-            TextView t = chip(lenses.get(i).label);
-            mark(t, i == lensIndex);
-            t.setOnClickListener(v -> selectLens(index));
-            lensRow.addView(t);
+            say("No app can open this file. Find it in DCIM/RawCam.");
         }
     }
 
@@ -722,6 +936,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         thread.start();
         handler = new Handler(thread.getLooper());
         orientationListener.enable();
+        ui.post(backdropStep);
 
         if (hasPermission(Manifest.permission.CAMERA)) {
             findLenses();
@@ -732,13 +947,14 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             askedPermission = true;
             requestPermissions(new String[]{Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO}, 1);
         } else {
-            info.setText("Allow the camera permission in Settings.");
+            say("Allow the camera permission in Settings.");
         }
     }
 
     @Override
     protected void onPause() {
         orientationListener.disable();
+        ui.removeCallbacks(backdropStep);
         stopPanorama(false);
         cancelTimer();
         handler.post(this::close);
@@ -825,22 +1041,10 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 stillExtension = heif ? ".heic" : ".jpg";
                 stillMime = heif ? "image/heic" : "image/jpeg";
                 Size jpeg = largest(map.getOutputSizes(type));
+                heifOk = map.getOutputSizes(ImageFormat.HEIC) != null;
+                Size bigger = largest(map.getHighResolutionOutputSizes(type));
+                if (!noHighRes && bigger != null && largest(new Size[]{jpeg, bigger}) == bigger) jpeg = bigger;
                 String maxNote = "";
-                if (maxRes) {
-                    StreamConfigurationMap big =
-                            chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION);
-                    Size full = big == null ? null : largest(big.getOutputSizes(type),
-                            big.getHighResolutionOutputSizes(type));
-                    Size high = largest(map.getHighResolutionOutputSizes(type));
-                    if (full != null) {
-                        jpeg = full;
-                        maxPixelMode = true;
-                    } else if (high != null && largest(new Size[]{jpeg, high}) == high) {
-                        jpeg = high;
-                    } else {
-                        maxNote = " (no bigger size offered to apps)";
-                    }
-                }
                 shape = jpeg;
 
                 Size raw = null;
@@ -875,7 +1079,14 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             createSession(outputs, () -> {
                 startRepeating(CameraDevice.TEMPLATE_PREVIEW, null);
                 show(message);
-            }, () -> show("This lens refused this setup. Try another lens or turn MAX MP off."));
+            }, () -> {
+                if (!noHighRes && !videoMode) {
+                    noHighRes = true;
+                    startPreviewSession();
+                } else {
+                    show("This lens refused this setup. Try another format.");
+                }
+            });
         } catch (CameraAccessException | RuntimeException e) {
             show("Setup failed: " + e.getMessage());
         }
@@ -958,7 +1169,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     /** True when the current focus mode can be locked with an AF trigger. */
     private boolean canLockFocus() {
-        if (closestFocus() == 0) return false;
+        if (closestFocus() == 0 || locked || proFocus > 0) return false;
         if (macro) return supportsAf(CameraMetadata.CONTROL_AF_MODE_MACRO);
         return supportsAf(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
     }
@@ -1002,6 +1213,14 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                             : CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
         }
 
+        int scene = new int[]{0, CameraMetadata.CONTROL_SCENE_MODE_HDR,
+                CameraMetadata.CONTROL_SCENE_MODE_NIGHT}[extras.get("scene")];
+        if (!video && scene != 0
+                && has(controls.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES), scene)) {
+            b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE);
+            b.set(CaptureRequest.CONTROL_SCENE_MODE, scene);
+        }
+
         MeteringRectangle[] area = focusArea;
         if (area != null) {
             Integer af = controls.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF);
@@ -1014,6 +1233,12 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         if (steps != null && step != null && step.floatValue() > 0)
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
                     steps.clamp(Math.round(ev / step.floatValue())));
+
+        boolean hold = locked;
+        b.set(CaptureRequest.CONTROL_AE_LOCK, hold);
+        if (hold && !video && closestFocus() > 0 && supportsAf(CameraMetadata.CONTROL_AF_MODE_AUTO))
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO);
+        applyManual(b, false);
 
         Range<Float> range = controls.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
         if (range != null) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, range.clamp(zoom));
@@ -1065,7 +1290,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         show("Hold still");
         handler.postDelayed(() -> {
             if (stage != IDLE && mine == shot) finishShot("Capture timed out, try again.");
-        }, 12000);
+        }, 12000 + (manualExposure() && proShutter > 0
+                ? 3 * exposureAt(controls, proShutter) / 1_000_000 : 0));
         if (!canLockFocus()) { meter(); return; }
         try {
             request.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
@@ -1081,7 +1307,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     /** Lets exposure measure with a pre-flash before a flash photo. */
     private void meter() {
-        if (!hasFlash() || (flash != FLASH_AUTO && flash != FLASH_ON)) { takePicture(); return; }
+        if (manualExposure() || !hasFlash() || (flash != FLASH_AUTO && flash != FLASH_ON)) { takePicture(); return; }
         final int mine = shot;
         stage = METER;
         sawPrecapture = false;
@@ -1102,6 +1328,12 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private final CameraCaptureSession.CaptureCallback watcher = new CameraCaptureSession.CaptureCallback() {
         @Override
         public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest q, TotalCaptureResult r) {
+            Integer iso = r.get(CaptureResult.SENSOR_SENSITIVITY);
+            Long time = r.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+            if (proIso == 0 && proShutter == 0) {
+                if (iso != null) autoIso = iso;
+                if (time != null) autoExposure = time;
+            }
             if (stage == FOCUS && canLockFocus()) {
                 Integer af = r.get(CaptureResult.CONTROL_AF_STATE);
                 if (af != null && (af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
@@ -1133,6 +1365,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             if (jpegReader != null) b.addTarget(jpegReader.getSurface());
             if (rawReader != null) b.addTarget(rawReader.getSurface());
             applyControls(b, false);
+            applyManual(b, true);
             if (maxPixelMode)
                 b.set(CaptureRequest.SENSOR_PIXEL_MODE, CaptureRequest.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
 
@@ -1150,6 +1383,10 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 b.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_PRESET_CURVE);
                 b.set(CaptureRequest.TONEMAP_PRESET_CURVE, CaptureRequest.TONEMAP_PRESET_CURVE_SRGB);
             }
+            setIfSupported(b, CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES,
+                    CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY);
+            setIfSupported(b, CameraCharacteristics.SHADING_AVAILABLE_MODES,
+                    CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY);
             int[] quality = {100, 95, 90};
             b.set(CaptureRequest.JPEG_QUALITY, (byte) quality[extras.get("quality")]);
             b.set(CaptureRequest.JPEG_ORIENTATION, rotation());
@@ -1290,14 +1527,31 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     // ---------------------------------------------------------------- video
 
-    /** Largest 16:9 size up to 4K that the recorder accepts. */
+    private static String videoType(Size s) {
+        return s.getWidth() > 1920 ? "video/hevc" : "video/avc";
+    }
+
+    private static boolean encodable(Size s) {
+        for (android.media.MediaCodecInfo codec : new android.media.MediaCodecList(
+                android.media.MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+            if (!codec.isEncoder()) continue;
+            for (String type : codec.getSupportedTypes())
+                if (type.equalsIgnoreCase(videoType(s)) && codec.getCapabilitiesForType(type)
+                        .getVideoCapabilities().areSizeAndRateSupported(s.getWidth(), s.getHeight(), 30))
+                    return true;
+        }
+        return false;
+    }
+
+    /** Largest 16:9 size that both the camera and the video encoder accept. */
     private Size chooseVideoSize(StreamConfigurationMap map) {
+        int limit = new int[]{3840, 1920, 1280}[extras.get("video")];
         Size best = null;
         for (Size s : map.getOutputSizes(MediaRecorder.class)) {
-            if (s.getWidth() > new int[]{3840, 1920, 1280}[extras.get("video")] || s.getWidth() * 9 != s.getHeight() * 16) continue;
+            if (s.getWidth() > limit || s.getWidth() * 9 != s.getHeight() * 16 || !encodable(s)) continue;
             if (best == null || s.getWidth() > best.getWidth()) best = s;
         }
-        return best != null ? best : largest(map.getOutputSizes(MediaRecorder.class));
+        return best != null ? best : new Size(1280, 720);
     }
 
     private void startRecording() {
@@ -1313,7 +1567,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
             recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
             recorder.setOutputFile(videoFile.getFileDescriptor());
-            recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+            recorder.setVideoEncoder(videoSize.getWidth() > 1920
+                    ? MediaRecorder.VideoEncoder.HEVC : MediaRecorder.VideoEncoder.H264);
             recorder.setVideoSize(videoSize.getWidth(), videoSize.getHeight());
             recorder.setVideoFrameRate(30);
             recorder.setVideoEncodingBitRate(videoSize.getWidth() > 1920 ? 45_000_000 : 16_000_000);
@@ -1383,7 +1638,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     private void showRecording(boolean on) {
         runOnUiThread(() -> {
-            styleShutter(on);
+            shutter.set(videoMode, on);
             timer.setVisibility(on ? View.VISIBLE : View.GONE);
             if (on) {
                 timer.setBase(SystemClock.elapsedRealtime());
@@ -1420,6 +1675,6 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     private void show(String value) {
         Report.note(value);
-        runOnUiThread(() -> info.setText(value));
+        runOnUiThread(() -> say(value));
     }
 }

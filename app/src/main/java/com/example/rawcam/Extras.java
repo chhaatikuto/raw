@@ -39,14 +39,15 @@ import java.util.concurrent.Executors;
 final class Extras {
     // Each setting: key, title, then its choices. The first choice is the default.
     private static final String[][] SETTINGS = {
-            {"look", "Colour look (extra copy)", "Off", "Vivid", "Contrast", "Warm", "Black and white"},
-            {"processing", "Photo processing", "Phone's best", "Minimal"},
-            {"quality", "JPEG quality", "100", "95", "90"},
-            {"wb", "White balance", "Auto", "Daylight", "Cloudy", "Indoor bulb", "Tube light"},
-            {"video", "Video size", "Up to 4K", "Up to 1080p", "Up to 720p"},
-            {"stable", "Video stabilisation", "On", "Off"},
-            {"sound", "Shutter sound", "On", "Off"},
-            {"level", "Level line", "Off", "On"},
+            {"style", "Photo · Colour look (extra copy)", "Vivid", "Contrast", "Warm", "Black and white", "Off"},
+            {"scene", "Photo · Scene", "Auto", "HDR (hold still)", "Night"},
+            {"processing", "Photo · Processing", "Phone's best", "Minimal"},
+            {"quality", "Photo · JPEG quality", "100", "95", "90"},
+            {"wb", "Photo · White balance", "Auto", "Daylight", "Cloudy", "Indoor bulb", "Tube light"},
+            {"video", "Video · Size", "Best", "Up to 1080p", "Up to 720p"},
+            {"stable", "Video · Stabilisation", "On", "Off"},
+            {"sound", "General · Shutter sound", "On", "Off"},
+            {"level", "General · Level line", "Off", "On"},
     };
 
     private final Activity activity;
@@ -143,8 +144,8 @@ final class Extras {
 
     /** Saves a coloured copy. The original JPEG and the RAW file are never changed. */
     void applyLook(Uri original) {
-        int look = get("look");
-        if (look == 0 || original == null) return;
+        int look = get("style") + 1;
+        if (look == 5 || original == null) return;
         worker.execute(() -> {
             try {
                 Bitmap source = ImageDecoder.decodeBitmap(
@@ -170,7 +171,7 @@ final class Extras {
     private static ColorMatrix matrix(int look) {
         ColorMatrix m = new ColorMatrix();
         if (look == 1) {
-            m.setSaturation(1.3f);
+            m.setSaturation(1.22f);
             m.postConcat(contrast(1.08f));
         } else if (look == 2) {
             m = contrast(1.25f);
