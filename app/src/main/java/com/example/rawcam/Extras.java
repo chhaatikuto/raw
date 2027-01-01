@@ -51,12 +51,13 @@ final class Extras {
     // Each setting: key, title, then its choices. The first choice is the default.
     private static final String[][] SETTINGS = {
             {"style", "Photo · Colour look (extra copy)", "Vivid", "Contrast", "Warm", "Black and white", "Off"},
+            {"upscale", "Photo · Detail mode output", "Full frame", "2x upscale"},
             {"maker", "Photo · Chip multi-frame (experimental)", "Off", "On"},
             {"scene", "Photo · Scene", "Auto", "HDR (hold still)", "Night"},
             {"processing", "Photo · Processing", "Phone's best", "Minimal"},
             {"quality", "Photo · JPEG quality", "100", "95", "90"},
             {"wb", "Photo · White balance", "Auto", "Daylight", "Cloudy", "Indoor bulb", "Tube light"},
-            {"video", "Video · Size", "Best", "Up to 1080p", "Up to 720p"},
+            {"videomode", "Video · Resolution and frame rate", "Best", "4K 30", "1440p 30", "1080p 60", "1080p 30", "720p 30"},
             {"stable", "Video · Stabilisation", "On", "Off"},
             {"sound", "General · Shutter sound", "On", "Off"},
             {"level", "General · Level line", "Off", "On"},
@@ -77,6 +78,8 @@ final class Extras {
 
     private static final java.util.Map<String, String> HELP = java.util.Map.of(
             "style", "Saves a second, coloured copy",
+            "videomode", "If this camera cannot do a mode, the next best is used",
+            "upscale", "2x rebuilds the centre from 8 handheld frames",
             "maker", "Asks the phone's chip to merge frames, if it allows apps to",
             "processing", "Minimal keeps more grain and less sharpening",
             "scene", "Uses the phone's HDR or night tuning");

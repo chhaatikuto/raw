@@ -99,9 +99,11 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private volatile int autoIso = 100;
     private volatile long autoExposure = 20_000_000L;
     private LinearLayout proPanel;
-    private static final int FRAMES = 6;
+    private static final int FRAMES = 6, UPSCALE_FRAMES = 8;
+    private volatile boolean upscaling;
     private volatile boolean detail, merging;
     private final List<byte[]> burst = new ArrayList<>();  // camera thread only
+    private int wanted = FRAMES;                          // camera thread only
     private final java.util.concurrent.ExecutorService merger =
             java.util.concurrent.Executors.newSingleThreadExecutor();
 
@@ -119,7 +121,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     private ImageView thumbnail;
     private View blink, grid, focusRing;
-    private volatile int format = JPEG_RAW, ev = 0;
+    private volatile int format = JPEG_RAW;
+    private volatile float ev = 0;   // brightness in stops, -2 to +2
     private int timerIndex, secondsLeft;
     private float downZoom = 1f;
     private volatile MeteringRectangle[] focusArea;
@@ -151,7 +154,11 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private MediaRecorder recorder;
     private ParcelFileDescriptor videoFile;
     private Uri videoUri;
-    private boolean recording;
+    private volatile boolean recording;
+    private static final long IDLE_MILLIS = 60_000;
+    private boolean sleeping;                      // screen thread only
+    private int videoFps = 30;
+    private String videoNote = "";
 
     // ---------------------------------------------------------------- screen
 
@@ -493,8 +500,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         });
 
         LinearLayout light = group("EXPOSURE AND FOCUS");
-        tile(light, "Exposure\n" + (ev > 0 ? "+" + ev : ev), ev != 0, () -> {
-            ev = ev >= 2 ? -2 : ev + 1;
+        tile(light, "Exposure\n" + brightness(), ev != 0, () -> {
+            ev = ev >= 2 ? -2 : (float) Math.floor(ev) + 1;
             refreshPreview();
         });
         boolean manual = proIso > 0 || proShutter > 0 || proFocus > 0;
@@ -514,6 +521,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         });
         tile(tools, "Read\ntext", false, () -> extras.readText(preview.getBitmap()));
         tile(tools, "Settings", false, () -> extras.showSettings(() -> {
+            syncUpscale();
             grid.invalidate();
             reconfigure();
         }));
@@ -549,6 +557,10 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     /** Zoom pills, or the text reader button in scan mode. */
     private void buildLensRow() {
         lensRow.removeAllViews();
+        if (upscaling) {
+            pill("2x upscale", true, () -> { });
+            return;
+        }
         if (uiMode == SCAN) {
             pill("Read text", false, () -> extras.readText(preview.getBitmap()));
             return;
@@ -596,6 +608,15 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         }
     }
 
+    /** The 2x upscale shows a 2x preview, captures the full frame and rebuilds the centre. */
+    private void syncUpscale() {
+        boolean next = uiMode == DETAIL && extras.get("upscale") == 1;
+        if (next) zoom = downZoom = 2f;
+        else if (upscaling) zoom = downZoom = 1f;
+        upscaling = next;
+        buildLensRow();
+    }
+
     private void selectMode(int next) {
         next = Math.max(0, Math.min(MODES.length - 1, next));
         if (next == uiMode) return;
@@ -616,7 +637,9 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             detail = next == DETAIL;
             reconfigure();
         }
-        if (detail) say("Merges 6 frames. Hold still for a second.");
+        syncUpscale();
+        if (detail) say(upscaling ? "2x upscale: hold in your hands, as steady as you can"
+                : "Merges 6 frames. Hold still for a second.");
         if (next == PANO) say("Press the shutter, then turn slowly to the right");
         if (next == SCAN) say("Point at a code and press the shutter");
     }
@@ -648,11 +671,16 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     // ---------------------------------------------------------------- interaction
 
+    private String brightness() {
+        return ev == 0 ? "0" : String.format(Locale.US, "%+.1f", ev);
+    }
+
     private void addGestures() {
         ScaleGestureDetector pinch = new ScaleGestureDetector(this,
                 new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
             public boolean onScale(ScaleGestureDetector d) {
+                if (upscaling) return true;
                 downZoom = Math.max(1f, Math.min(10f, downZoom * d.getScaleFactor()));
                 zoom = downZoom;
                 say(String.format(Locale.US, "Zoom %.1fx", zoom));
@@ -661,7 +689,6 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             }
         });
         GestureDetector taps = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
-            @Override public boolean onDown(MotionEvent e) { return true; }
             @Override
             public boolean onSingleTapUp(MotionEvent e) {
                 if (sheet.getVisibility() == View.VISIBLE) showSheet(false);
@@ -676,9 +703,35 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 locked = false;
                 lockAt(e.getX(), e.getY());
             }
+            private float startEv;
+            private boolean adjusting;
+
+            /** Drag up to brighten, down to darken. Half the screen is two stops. */
+            @Override
+            public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
+                if (a == null || sheet.getVisibility() == View.VISIBLE) return false;
+                float up = a.getY() - b.getY(), side = Math.abs(a.getX() - b.getX());
+                if (!adjusting) {
+                    if (Math.abs(up) < dp(24) || Math.abs(up) < side * 1.5f) return false;
+                    adjusting = true;
+                    startEv = ev;
+                }
+                float next = Math.max(-2, Math.min(2, startEv + up / (frame.getHeight() / 4f)));
+                ev = Math.round(next * 6) / 6f;
+                say("Brightness " + brightness());
+                if (handler != null) handler.post(MainActivity.this::applyPreview);
+                return true;
+            }
+
+            @Override
+            public boolean onDown(MotionEvent e) {
+                adjusting = false;
+                return true;
+            }
+
             @Override
             public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
-                if (Math.abs(vx) > Math.abs(vy) * 1.5f) selectMode(uiMode + (vx < 0 ? 1 : -1));
+                if (!adjusting && Math.abs(vx) > Math.abs(vy) * 1.5f) selectMode(uiMode + (vx < 0 ? 1 : -1));
                 return true;
             }
         });
@@ -825,7 +878,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         zoom = downZoom = 1f;
         focusArea = null;
         locked = false;
-        buildLensRow();
+        syncUpscale();
         reconfigure();
     }
 
@@ -919,6 +972,8 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         thread.start();
         handler = new Handler(thread.getLooper());
         orientationListener.enable();
+        sleeping = false;
+        stayAwake();
 
         if (hasPermission(Manifest.permission.CAMERA)) {
             findLenses();
@@ -936,6 +991,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     @Override
     protected void onPause() {
         orientationListener.disable();
+        ui.removeCallbacks(rest);
         stopPanorama(false);
         cancelTimer();
         handler.post(this::close);
@@ -956,8 +1012,38 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
 
     // ---------------------------------------------------------------- opening
 
+    private final Runnable rest = new Runnable() {
+        @Override
+        public void run() {
+            if (handler == null) return;
+            if (recording || merging || panorama != null || secondsLeft > 0) {
+                ui.postDelayed(this, IDLE_MILLIS);
+                return;
+            }
+            sleeping = true;
+            handler.post(MainActivity.this::close);
+            info.animate().cancel();
+            info.setText("Camera resting to save battery. Tap to resume.");
+            info.setAlpha(1f);
+        }
+    };
+
+    private void stayAwake() {
+        ui.removeCallbacks(rest);
+        ui.postDelayed(rest, IDLE_MILLIS);
+    }
+
+    @Override
+    public void onUserInteraction() {
+        super.onUserInteraction();
+        if (sleeping) reconfigure();
+        else stayAwake();
+    }
+
     private void reconfigure() {
         if (handler == null) return;
+        sleeping = false;
+        stayAwake();
         handler.post(this::close);
         if (preview.isAvailable()) open();
     }
@@ -1015,7 +1101,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             if (videoMode) {
                 videoSize = chooseVideoSize(map);
                 shape = videoSize;
-                note = "Video " + videoSize.getWidth() + "x" + videoSize.getHeight();
+                note = "Video " + videoSize.getWidth() + "x" + videoSize.getHeight() + " " + videoFps + " fps" + videoNote;
             } else {
                 boolean heif = !detail && format == HEIF && map.getOutputSizes(ImageFormat.HEIC) != null;
                 int type = heif ? ImageFormat.HEIC : ImageFormat.JPEG;
@@ -1034,7 +1120,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                     raw = largest(map.getOutputSizes(ImageFormat.RAW_SENSOR));
                 }
                 if (detail || format != RAW_ONLY || raw == null) {
-                    jpegReader = ImageReader.newInstance(jpeg.getWidth(), jpeg.getHeight(), type, detail ? FRAMES + 1 : 2);
+                    jpegReader = ImageReader.newInstance(jpeg.getWidth(), jpeg.getHeight(), type, detail ? UPSCALE_FRAMES + 1 : 2);
                     jpegReader.setOnImageAvailableListener(r -> onImage(r, false), handler);
                     OutputConfiguration still = new OutputConfiguration(jpegReader.getSurface());
                     if (maxPixelMode)
@@ -1076,7 +1162,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
     private Surface preparePreview(StreamConfigurationMap map, Size shape) {
         Size best = null, fallback = null;
         for (Size s : map.getOutputSizes(SurfaceTexture.class)) {
-            if (s.getWidth() > 1920 || s.getHeight() > 1440) continue;
+            if (s.getWidth() > 1440 || s.getHeight() > 1080) continue;
             if (fallback == null || s.getWidth() > fallback.getWidth()) fallback = s;
             float diff = Math.abs((float) s.getWidth() / s.getHeight()
                     - (float) shape.getWidth() / shape.getHeight());
@@ -1201,6 +1287,9 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_USE_SCENE_MODE);
             b.set(CaptureRequest.CONTROL_SCENE_MODE, scene);
         }
+
+        if (video && steadyRate(videoFps))
+            b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(videoFps, videoFps));
 
         MeteringRectangle[] area = focusArea;
         if (area != null) {
@@ -1379,12 +1468,15 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 b.set(CaptureRequest.JPEG_QUALITY, (byte) 100);
             }
             useMakerMerge(b);
+            if (upscaling && controls.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) != null)
+                b.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1f);
 
             final int mine = shot;
             if (detail) {
                 burst.clear();
                 List<CaptureRequest> requests = new ArrayList<>();
-                for (int i = 0; i < FRAMES; i++) requests.add(b.build());
+                wanted = upscaling ? UPSCALE_FRAMES : FRAMES;
+                for (int i = 0; i < wanted; i++) requests.add(b.build());
                 session.captureBurst(requests, new CameraCaptureSession.CaptureCallback() {
                     @Override
                     public void onCaptureFailed(CameraCaptureSession s, CaptureRequest q, CaptureFailure f) {
@@ -1425,7 +1517,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             buffer.get(bytes);
             image.close();
             burst.add(bytes);
-            if (burst.size() == FRAMES) mergeBurst();
+            if (burst.size() == wanted) mergeBurst();
             return;
         }
         if (isRaw) rawImage = image;
@@ -1437,6 +1529,7 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         final List<byte[]> frames = new ArrayList<>(burst);
         burst.clear();
         final int turn = rotation();
+        final boolean enlarge = wanted == UPSCALE_FRAMES;
         merging = true;
         finishShot("Processing, you can keep the app open");
         merger.execute(() -> {
@@ -1444,9 +1537,18 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                 Merge merge = null;
                 int width = 0, height = 0;
                 int[] pixels = null;
+                List<int[]> crops = new ArrayList<>();
                 for (byte[] bytes : frames) {
                     Bitmap one = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-                    if (merge == null) {
+                    if (enlarge) {
+                        // Keep only the centre half of each frame.
+                        width = one.getWidth() / 2 * 2;
+                        height = one.getHeight() / 2 * 2;
+                        int w = width / 2, h = height / 2;
+                        int[] crop = new int[w * h];
+                        one.getPixels(crop, 0, w, (one.getWidth() - w) / 2, (one.getHeight() - h) / 2, w, h);
+                        crops.add(crop);
+                    } else if (merge == null) {
                         width = one.getWidth();
                         height = one.getHeight();
                         int[] first = new int[width * height];
@@ -1460,14 +1562,16 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
                     one.recycle();
                 }
                 pixels = null;
-                Bitmap full = Bitmap.createBitmap(merge.finish(0.6f), width, height, Bitmap.Config.ARGB_8888);
+                int[] result = enlarge ? SuperRes.upscale(crops, width / 2, height / 2) : merge.finish(0.6f);
+                crops.clear();
+                Bitmap full = Bitmap.createBitmap(result, width, height, Bitmap.Config.ARGB_8888);
                 merge = null;
                 if (turn != 0) {
                     android.graphics.Matrix matrix = new android.graphics.Matrix();
                     matrix.postRotate(turn);
                     full = Bitmap.createBitmap(full, 0, 0, width, height, matrix, true);
                 }
-                Uri uri = extras.saveBitmap(full, "DETAIL");
+                Uri uri = extras.saveBitmap(full, enlarge ? "UPSCALE" : "DETAIL");
                 full.recycle();
                 showThumbnail(uri);
                 show("Detail photo saved");
@@ -1604,27 +1708,66 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
         return s.getWidth() > 1920 ? "video/hevc" : "video/avc";
     }
 
-    private static boolean encodable(Size s) {
+    private static boolean encodable(Size s, int fps) {
         for (android.media.MediaCodecInfo codec : new android.media.MediaCodecList(
                 android.media.MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (!codec.isEncoder()) continue;
             for (String type : codec.getSupportedTypes())
                 if (type.equalsIgnoreCase(videoType(s)) && codec.getCapabilitiesForType(type)
-                        .getVideoCapabilities().areSizeAndRateSupported(s.getWidth(), s.getHeight(), 30))
+                        .getVideoCapabilities().areSizeAndRateSupported(s.getWidth(), s.getHeight(), fps))
                     return true;
         }
         return false;
     }
 
-    /** Largest 16:9 size that both the camera and the video encoder accept. */
-    private Size chooseVideoSize(StreamConfigurationMap map) {
-        int limit = new int[]{3840, 1920, 1280}[extras.get("video")];
-        Size best = null;
-        for (Size s : map.getOutputSizes(MediaRecorder.class)) {
-            if (s.getWidth() > limit || s.getWidth() * 9 != s.getHeight() * 16 || !encodable(s)) continue;
-            if (best == null || s.getWidth() > best.getWidth()) best = s;
+    private boolean steadyRate(int fps) {
+        Range<Integer>[] ranges = controls.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+        if (ranges != null) for (Range<Integer> r : ranges)
+            if (r.getLower() == fps && r.getUpper() == fps) return true;
+        return false;
+    }
+
+    /** The maker's own recording profile counts as proof that 4K works. */
+    private boolean makerRecords4k() {
+        try {
+            return android.media.CamcorderProfile.hasProfile(Integer.parseInt(camera.getId()),
+                    android.media.CamcorderProfile.QUALITY_2160P);
+        } catch (RuntimeException e) {
+            return false;
         }
-        return best != null ? best : new Size(1280, 720);
+    }
+
+    private Size usable(StreamConfigurationMap map, int width, int fps) {
+        for (Size s : map.getOutputSizes(MediaRecorder.class)) {
+            if (s.getWidth() != width || s.getWidth() * 9 != s.getHeight() * 16) continue;
+            long shortest = map.getOutputMinFrameDuration(MediaRecorder.class, s);
+            if (!steadyRate(fps) || shortest > 1_000_000_000L / fps + 100_000) continue;
+            if (encodable(s, fps) || (width == 3840 && fps == 30 && makerRecords4k())) return s;
+        }
+        return null;
+    }
+
+    /** Sets videoFps and returns the size: the chosen mode, or the best one this camera can do. */
+    private Size chooseVideoSize(StreamConfigurationMap map) {
+        // {width, fps}, in the same order as the setting. "Best" comes first.
+        int[][] modes = {{0, 30}, {3840, 30}, {2560, 30}, {1920, 60}, {1920, 30}, {1280, 30}};
+        int[] wish = modes[extras.get("videomode")];
+        videoNote = "";
+        if (wish[0] != 0) {
+            Size size = usable(map, wish[0], wish[1]);
+            if (size != null) {
+                videoFps = wish[1];
+                return size;
+            }
+            videoNote = " (chosen mode isn't available on this camera)";
+        }
+        videoFps = 30;
+        for (int width : new int[]{3840, 2560, 1920, 1280}) {
+            if (wish[0] != 0 && width > wish[0]) continue;
+            Size size = usable(map, width, 30);
+            if (size != null) return size;
+        }
+        return new Size(1280, 720);
     }
 
     private void startRecording() {
@@ -1643,8 +1786,10 @@ public class MainActivity extends Activity implements TextureView.SurfaceTexture
             recorder.setVideoEncoder(videoSize.getWidth() > 1920
                     ? MediaRecorder.VideoEncoder.HEVC : MediaRecorder.VideoEncoder.H264);
             recorder.setVideoSize(videoSize.getWidth(), videoSize.getHeight());
-            recorder.setVideoFrameRate(30);
-            recorder.setVideoEncodingBitRate(videoSize.getWidth() > 1920 ? 45_000_000 : 16_000_000);
+            recorder.setVideoFrameRate(videoFps);
+            int width = videoSize.getWidth();
+            recorder.setVideoEncodingBitRate(width >= 3840 ? 48_000_000 : width > 1920 ? 32_000_000
+                    : width > 1280 ? (videoFps == 60 ? 26_000_000 : 17_000_000) : 10_000_000);
             if (sound) {
                 recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
                 recorder.setAudioSamplingRate(48000);

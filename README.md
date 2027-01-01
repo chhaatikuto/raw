@@ -23,6 +23,13 @@ A camera app that uses only Android's Camera2 API. The only added library is Goo
 - Detail mode: merges 6 frames to reduce noise (hold still; JPEG only).
 - Text and code results: read aloud, dial, email, open link.
 
+- Settings > Detail mode output > 2x upscale: multi-frame super-resolution of the centre.
+
+- Video modes: 4K 30, 1440p 30, 1080p 60/30, 720p 30, where the camera supports them.
+- Battery: the camera switches off after 60 seconds without a touch.
+
+- Swipe up or down on the preview to change brightness.
+
 Files go to DCIM/RawCam.
 
 ## Build with Android Studio

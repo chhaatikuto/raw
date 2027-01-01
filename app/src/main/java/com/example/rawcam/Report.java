@@ -130,6 +130,12 @@ final class Report {
         for (android.hardware.camera2.CaptureRequest.Key<?> key : c.getAvailableCaptureRequestKeys())
             if (!key.getName().startsWith("android.")) out.append(' ').append(key.getName());
         out.append('\n');
+        try {
+            out.append("Maker 4K profile: ").append(android.media.CamcorderProfile.hasProfile(
+                    Integer.parseInt(id), android.media.CamcorderProfile.QUALITY_2160P)).append('\n');
+        } catch (RuntimeException e) {
+            out.append("Maker 4K profile: unknown\n");
+        }
         sizes("Normal", c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP), out);
         sizes("Maximum resolution", c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION), out);
         try {
